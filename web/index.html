@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TripSplit — Collaborative Trip Planner, Dining &amp; Smart Settlement</title>
+  <meta name="description" content="Manage ongoing and past group trips, plan multi-stop routes and food spots, track shared expenses with late-joiner rules, and settle with minimal transfers." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand-group">
+        <button id="nav-home-btn" class="brand-btn" type="button" aria-label="All Trips Home">
+          <svg class="brand-icon" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+            <rect x="2" y="2" width="24" height="24" rx="6" fill="currentColor" opacity="0.12"></rect>
+            <path d="M7 18 L12 10 L17 15 L21 9" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"></path>
+            <circle cx="7" cy="18" r="2.1" fill="currentColor"></circle>
+            <circle cx="12" cy="10" r="2.1" fill="currentColor"></circle>
+            <circle cx="17" cy="15" r="2.1" fill="currentColor"></circle>
+            <circle cx="21" cy="9" r="2.1" fill="currentColor"></circle>
+          </svg>
+          <span class="brand-name">TripSplit</span>
+        </button>
+        <span id="header-breadcrumb" class="breadcrumb-sep muted small" hidden>/</span>
+        <span id="header-trip-name" class="small strong truncate" hidden></span>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="sync-indicator" class="sync-indicator" aria-live="polite" hidden>
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="sync-label">Synced</span>
+          <button id="manual-sync-btn" class="btn btn-ghost btn-sm" type="button" title="Check for updates from other members">Sync</button>
+        </div>
+        <span id="db-status-pill" class="meta-chip muted xs" hidden>DB</span>
+        <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button" aria-pressed="false" aria-label="Toggle color theme">
+          Dark Mode
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-shell" tabindex="-1">
+    <div id="live-announcer" class="sr-only" aria-live="polite"></div>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+    <!-- Page 1: All Trips Dashboard (Ongoing & Past) -->
+    <section id="lobby-view" aria-labelledby="lobby-heading">
+      <div class="page-head">
+        <div>
+          <h1 id="lobby-heading">Trips</h1>
+          <p class="muted small">Open an ongoing group trip, review past settled trips, or start a new itinerary.</p>
+        </div>
+        <div class="page-head-actions">
+          <form id="join-code-form" class="inline-form" novalidate>
+            <label class="sr-only" for="join-code-input">Trip join code</label>
+            <input id="join-code-input" name="code" type="text" maxlength="16" placeholder="Join code (e.g. RAJ2026)" autocomplete="off" required />
+            <button class="btn btn-secondary" type="submit">Join</button>
+          </form>
+          <button id="open-create-trip-btn" class="btn btn-primary" type="button">+ New Trip</button>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="segmented" role="group" aria-label="Filter trips by status">
+          <button type="button" class="seg-btn is-active" data-trip-filter="all">All Trips</button>
+          <button type="button" class="seg-btn" data-trip-filter="active">Ongoing</button>
+          <button type="button" class="seg-btn" data-trip-filter="closed">Past &amp; Settled</button>
+        </div>
+        <div class="search-wrap">
+          <label class="sr-only" for="trips-search-input">Search trips</label>
+          <input id="trips-search-input" type="search" maxlength="60" placeholder="Search by trip name, city, or code..." />
+        </div>
+      </div>
+
+      <div id="trips-directory" class="trips-directory"></div>
+    </section>
+
+    <!-- Page 2: Active Trip Workspace -->
+    <section id="trip-view" hidden aria-labelledby="active-trip-title">
+      <div class="surface workspace-header">
+        <div class="workspace-top">
+          <div class="workspace-title-block">
+            <div class="workspace-meta-row">
+              <button id="back-to-trips-btn" class="btn btn-ghost btn-sm" type="button">← All Trips</button>
+              <span id="trip-status-badge" class="status-tag status-active">Ongoing</span>
+              <span id="trip-code-badge" class="meta-chip mono">CODE</span>
+              <span id="trip-version-badge" class="meta-chip muted xs">v1</span>
+            </div>
+            <h1 id="active-trip-title" class="trip-title">Trip Name</h1>
+            <p id="active-trip-meta" class="muted small"></p>
+          </div>
+          <div class="workspace-actions">
+            <button id="copy-invite-btn" class="btn btn-secondary btn-sm" type="button">Share Invite Link</button>
+            <button id="toggle-close-trip-btn" class="btn btn-warning btn-sm" type="button" hidden>Close &amp; Settle</button>
+          </div>
+        </div>
+
+        <div class="session-strip">
+          <div id="session-banner" class="session-left"></div>
+          <div id="demo-switcher-bar" class="session-right" hidden>
+            <label for="demo-member-select" class="xs muted strong">Demo Role:</label>
+            <select id="demo-member-select" class="compact-select"></select>
+            <button id="reset-demo-btn" class="btn btn-ghost btn-sm" type="button">Reset</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="kpi-strip"></div>
+      </div>
+
+      <!-- Focused 5-Tab Workspace Navigation -->
+      <div class="tabs-bar" role="tablist" aria-label="Trip workspace sections">
+        <button class="tab-btn" role="tab" id="tab-route" aria-selected="true" aria-controls="panel-route" data-tab="route" type="button">Route</button>
+        <button class="tab-btn" role="tab" id="tab-planner" aria-selected="false" aria-controls="panel-planner" data-tab="planner" type="button">Food &amp; Plans</button>
+        <button class="tab-btn" role="tab" id="tab-expenses" aria-selected="false" aria-controls="panel-expenses" data-tab="expenses" type="button">Expenses</button>
+        <button class="tab-btn" role="tab" id="tab-members" aria-selected="false" aria-controls="panel-members" data-tab="members" type="button">Group</button>
+        <button class="tab-btn" role="tab" id="tab-settlement" aria-selected="false" aria-controls="panel-settlement" data-tab="settlement" type="button">Settlement</button>
+      </div>
+
+      <div id="panel-route" role="tabpanel" aria-labelledby="tab-route" class="tab-panel"></div>
+      <div id="panel-planner" role="tabpanel" aria-labelledby="tab-planner" class="tab-panel" hidden></div>
+      <div id="panel-expenses" role="tabpanel" aria-labelledby="tab-expenses" class="tab-panel" hidden></div>
+      <div id="panel-members" role="tabpanel" aria-labelledby="tab-members" class="tab-panel" hidden></div>
+      <div id="panel-settlement" role="tabpanel" aria-labelledby="tab-settlement" class="tab-panel" hidden></div>
+    </section>
+
+    <dialog id="app-dialog" class="app-dialog" aria-labelledby="dialog-title">
+      <div class="dialog-header">
+        <h2 id="dialog-title" class="h3">Dialog</h2>
+        <button id="dialog-close-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Close dialog">Close</button>
+      </div>
+      <div id="dialog-body" class="dialog-body"></div>
+    </dialog>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span class="xs muted">TripSplit · Multi-stop routes, food &amp; stay planning, and deterministic settlement.</span>
+      <span class="xs muted">All calculations verified in exact integer minor units.</span>
+    </div>
+  </footer>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
