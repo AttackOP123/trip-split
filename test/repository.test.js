@@ -112,3 +112,16 @@ test('Repository migrate() upgrades legacy SQLite schemas missing invite_enabled
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('createDatabaseAdapter respects explicit sqlitePath even when DATABASE_URL is set', async () => {
+  const prev = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = 'postgresql://user:pass@localhost:5432/ignored_during_sqlite_override';
+  try {
+    const adapter = createDatabaseAdapter({ sqlitePath: ':memory:' });
+    assert.equal(adapter.kind, 'sqlite');
+    await adapter.close();
+  } finally {
+    if (prev === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prev;
+  }
+});

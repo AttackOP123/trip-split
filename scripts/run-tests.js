@@ -15,10 +15,15 @@ const files = readdirSync(TEST_DIR)
   .filter((f) => f.endsWith('.test.js'))
   .sort();
 
+const testEnv = { ...process.env };
+delete testEnv.DATABASE_URL;
+delete testEnv.SUPABASE_DB_URL;
+delete testEnv.NETLIFY_DB_URL;
+
 let failed = 0;
 for (const file of files) {
   console.log(`\nRunning ${file}...`);
-  const res = spawnSync(process.execPath, [resolve(TEST_DIR, file)], { stdio: 'inherit' });
+  const res = spawnSync(process.execPath, [resolve(TEST_DIR, file)], { stdio: 'inherit', env: testEnv });
   if (res.status !== 0) {
     failed += 1;
   }

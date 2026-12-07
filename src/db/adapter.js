@@ -65,12 +65,14 @@ function buildPgPoolConfig(pgUrl) {
  * or a local SQLite database file.
  */
 export function createDatabaseAdapter(options = {}) {
-  const pgUrl =
-    options.connectionString ??
-    process.env.DATABASE_URL ??
-    process.env.SUPABASE_DB_URL ??
-    process.env.NETLIFY_DB_URL ??
-    '';
+  // Explicit sqlitePath forces SQLite even when DATABASE_URL is configured in the environment.
+  const pgUrl = options.sqlitePath
+    ? (options.connectionString || '')
+    : (options.connectionString ??
+        process.env.DATABASE_URL ??
+        process.env.SUPABASE_DB_URL ??
+        process.env.NETLIFY_DB_URL ??
+        '');
   if (pgUrl) {
     const pool = new Pool(buildPgPoolConfig(pgUrl));
 
