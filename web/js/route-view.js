@@ -3,96 +3,102 @@
  * per-leg travel mode selector, mid-route stop insertion, reordering, and stop insights.
  */
 
-import { TRAVEL_MODES, TRAVEL_MODE_LIST, TRIP_STATUS } from '/shared/constants.js';
+import { MEMBER_STATUS, TRAVEL_MODES, TRAVEL_MODE_LIST, TRIP_STATUS } from '/shared/constants.js';
 import { cleanText, validateStopInput } from '/shared/validation.js';
-import { closeModal, el, formatMoney, guardNumericInput, mount, openModal, svgEl } from './dom.js';
+import { closeModal, el, formatMoney, guardNumericInput, mount, openModal, padDateTimeLocal, svgEl } from './dom.js';
+import { icon } from './icons.js';
 import { state } from './store.js';
 
-function renderRouteSvgMap(stops, insightsByStopId, selectedStopId, onSelectStop) {
+function renderRouteFlowchart(stops, insightsByStopId, spendByStop, baseCurrency, selectedStopId, onSelectStop) {
   if (!stops || stops.length === 0) return null;
-  const width = 720;
-  const height = 205;
-  const padX = 64;
-  const padY = 42;
+  const nodeW = 148;
+  const nodeH = 74;
+  const gap = 86;
+  const padX = 18;
+  const padY = 24;
+  const width = Math.max(640, padX * 2 + stops.length * nodeW + Math.max(0, stops.length - 1) * gap);
+  const height = nodeH + padY * 2;
+  const midY = padY + nodeH / 2;
 
-  const points = stops.map((s, idx) => {
-    const ins = insightsByStopId.get(s.id);
-    return { stop: s, idx, lat: ins?.lat ?? 24 + idx * 0.8, lon: ins?.lon ?? 73 + idx * 1.2 };
-  });
+  const connectors = [];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const x1 = padX + i * (nodeW + gap) + nodeW;
+    const x2 = x1 + gap - 6;
+    const mx = (x1 + x2) / 2;
+    const mode = TRAVEL_MODES[stops[i].travelModeToNext] || TRAVEL_MODES.car;
+    const legInfo = insightsByStopId.get(stops[i].id)?.legToNext;
 
-  const lats = points.map((p) => p.lat);
-  const lons = points.map((p) => p.lon);
-  const minLat = Math.min(...lats);
-  const maxLat = Math.max(...lats);
-  const minLon = Math.min(...lons);
-  const maxLon = Math.max(...lons);
-  const spanLat = Math.max(0.25, maxLat - minLat);
-  const spanLon = Math.max(0.25, maxLon - minLon);
-
-  const coords = points.map((p, idx) => {
-    const nx = points.length === 1 ? 0.5 : (p.lon - minLon) / spanLon;
-    const ny = points.length === 1 ? 0.5 : 1 - (p.lat - minLat) / spanLat;
-    const flowX = points.length === 1 ? 0.5 : idx / (points.length - 1);
-    return {
-      ...p,
-      x: padX + (0.62 * nx + 0.38 * flowX) * (width - padX * 2),
-      y: padY + ny * (height - padY * 2)
-    };
-  });
-
-  const segments = [];
-  for (let i = 0; i < coords.length - 1; i++) {
-    const a = coords[i];
-    const b = coords[i + 1];
-    const mode = TRAVEL_MODES[a.stop.travelModeToNext] || TRAVEL_MODES.car;
-    const mx = (a.x + b.x) / 2;
-    const my = (a.y + b.y) / 2;
-    segments.push(
+    connectors.push(
       svgEl('line', {
-        x1: a.x, y1: a.y, x2: b.x, y2: b.y,
-        stroke: 'var(--primary)', 'stroke-width': 2.4,
-        'stroke-dasharray': mode.id === 'flight' ? '6 5' : 'none', opacity: 0.72
+        x1, y1: midY, x2: x2 - 4, y2: midY,
+        stroke: 'var(--primary)', 'stroke-width': 2,
+        'stroke-dasharray': mode.id === 'flight' ? '5 4' : 'none'
+      }),
+      svgEl('polygon', {
+        points: `${x2},${midY} ${x2 - 7},${midY - 4} ${x2 - 7},${midY + 4}`,
+        fill: 'var(--primary)'
       }),
       svgEl('rect', {
-        x: mx - 24, y: my - 9, width: 48, height: 17, rx: 8,
+        x: mx - 28, y: midY - 19, width: 56, height: 17, rx: 8,
         fill: 'var(--surface)', stroke: 'var(--border)'
       }),
       svgEl('text', {
-        x: mx, y: my + 3, 'text-anchor': 'middle', fill: 'var(--text-muted)', 'font-size': 9, 'font-weight': 600
-      }, mode.id.toUpperCase())
+        x: mx, y: midY - 8, 'text-anchor': 'middle', fill: 'var(--primary)', 'font-size': 8.5, 'font-weight': 700
+      }, mode.id.toUpperCase()),
+      legInfo?.durationLabel
+        ? svgEl('text', {
+            x: mx, y: midY + 15, 'text-anchor': 'middle', fill: 'var(--text-muted)', 'font-size': 8.5
+          }, legInfo.distanceKm ? `~${legInfo.distanceKm}km · ${legInfo.durationLabel}` : legInfo.durationLabel)
+        : null
     );
   }
 
-  const nodes = coords.map((pt, idx) => {
-    const isSelected = pt.stop.id === selectedStopId;
-    const g = svgEl('g', { style: 'cursor:pointer;', tabindex: '0', role: 'button', 'aria-label': `Stop ${idx + 1}: ${pt.stop.name}` });
-    g.addEventListener('click', () => onSelectStop(pt.stop.id));
+  const nodes = stops.map((stop, idx) => {
+    const x = padX + idx * (nodeW + gap);
+    const isSelected = stop.id === selectedStopId;
+    const isFirst = idx === 0;
+    const isLast = idx === stops.length - 1;
+    const tag = isFirst ? `${idx + 1} · ORIGIN` : isLast ? `${idx + 1} · DEST` : `${idx + 1} · STOP`;
+    const stopSpend = spendByStop.get(stop.id) || 0;
+    const metaText = [
+      stop.durationHours > 0 ? `${stop.durationHours}h` : null,
+      stopSpend > 0 ? formatMoney(stopSpend, baseCurrency) : null
+    ].filter(Boolean).join(' · ') || 'Click for guide';
+
+    const g = svgEl('g', { style: 'cursor:pointer;', tabindex: '0', role: 'button', 'aria-label': `Stop ${idx + 1}: ${stop.name}` });
+    g.addEventListener('click', () => onSelectStop(stop.id));
     g.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        onSelectStop(pt.stop.id);
+        onSelectStop(stop.id);
       }
     });
 
-    g.appendChild(svgEl('circle', {
-      cx: pt.x, cy: pt.y, r: isSelected ? 12 : 9.5,
-      fill: isSelected ? 'var(--accent)' : 'var(--primary)',
-      stroke: 'var(--surface)', 'stroke-width': 2.4
+    g.appendChild(svgEl('rect', {
+      x, y: padY, width: nodeW, height: nodeH, rx: 8,
+      fill: isSelected ? 'var(--primary-soft)' : 'var(--surface)',
+      stroke: isSelected ? 'var(--primary)' : 'var(--border-strong)',
+      'stroke-width': isSelected ? 2 : 1.2
     }));
     g.appendChild(svgEl('text', {
-      x: pt.x, y: pt.y + 3.5, 'text-anchor': 'middle', fill: '#ffffff', 'font-size': 9.5, 'font-weight': 700
-    }, String(idx + 1)));
-    const labelY = pt.y < 50 ? pt.y + 23 : pt.y - 15;
+      x: x + 10, y: padY + 19, fill: isSelected ? 'var(--primary)' : 'var(--text-muted)',
+      'font-size': 8.5, 'font-weight': 700
+    }, tag));
     g.appendChild(svgEl('text', {
-      x: pt.x, y: labelY, 'text-anchor': 'middle', fill: 'var(--text)', 'font-size': 11, 'font-weight': isSelected ? 700 : 600
-    }, pt.stop.name.slice(0, 18)));
+      x: x + 10, y: padY + 39, fill: 'var(--text)',
+      'font-size': 12, 'font-weight': 700
+    }, stop.name.slice(0, 17)));
+    g.appendChild(svgEl('text', {
+      x: x + 10, y: padY + 58, fill: 'var(--text-muted)',
+      'font-size': 9.5
+    }, metaText.slice(0, 22)));
     return g;
   });
 
   return el('div', { className: 'route-svg-wrap' },
-    svgEl('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', role: 'img', 'aria-label': 'Interactive multi-stop route map' },
-      svgEl('title', {}, 'Trip Route Map'),
-      ...segments,
+    svgEl('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', style: `min-width:${Math.min(width, 640)}px;`, role: 'img', 'aria-label': 'Interactive multi-stop route flowchart' },
+      svgEl('title', {}, 'Trip Route Flowchart'),
+      ...connectors,
       ...nodes
     )
   );
@@ -100,8 +106,8 @@ function renderRouteSvgMap(stops, insightsByStopId, selectedStopId, onSelectStop
 
 function openStopModal({ mode, stop = null, insertAt = null, stopsCount = 0, onSubmit }) {
   const nameInput = el('input', { id: 'modal-stop-name', type: 'text', maxlength: 80, value: stop?.name || '', required: true, placeholder: 'e.g. Ajmer' });
-  const arrivalInput = el('input', { id: 'modal-stop-arr', type: 'datetime-local', value: (stop?.arrivalAt || '').slice(0, 16) });
-  const departureInput = el('input', { id: 'modal-stop-dep', type: 'datetime-local', value: (stop?.departureAt || '').slice(0, 16) });
+  const arrivalInput = el('input', { id: 'modal-stop-arr', type: 'datetime-local', value: padDateTimeLocal(stop?.arrivalAt) });
+  const departureInput = el('input', { id: 'modal-stop-dep', type: 'datetime-local', value: padDateTimeLocal(stop?.departureAt) });
   const durationInput = guardNumericInput(el('input', { id: 'modal-stop-dur', type: 'number', min: 0, max: 720, step: 0.5, value: String(stop?.durationHours ?? 0) }));
   const travelModeSelect = el('select', { id: 'modal-stop-mode' },
     el('option', { value: '' }, 'None (last stop)'),
@@ -176,16 +182,19 @@ export function renderRouteView(container, handlers) {
   const snap = state.snapshot;
   if (!snap) return;
 
-  const { trip, stops, routeInsights = [], analytics } = snap;
-  const canEdit = Boolean(snap.viewer) && trip.status === TRIP_STATUS.ACTIVE;
+  const { trip, stops, routeInsights = [], analytics, plannerItems = [] } = snap;
+  const canEdit = Boolean(snap.viewer) && snap.viewer.status === MEMBER_STATUS.ACTIVE && trip.status === TRIP_STATUS.ACTIVE;
   const insightsByStop = new Map(routeInsights.map((r) => [r.stopId, r]));
   const spendByStop = new Map((analytics?.stopBreakdown || []).map((s) => [s.stopId, s.totalMinor]));
+
+  const totalKm = routeInsights.reduce((sum, ins) => sum + (ins.legToNext?.distanceKm || 0), 0);
+  const totalStayHours = Math.round(stops.reduce((sum, s) => sum + Number(s.durationHours || 0), 0) * 10) / 10;
 
   if (!state.selectedStopId || !stops.some((s) => s.id === state.selectedStopId)) {
     state.selectedStopId = stops[0]?.id || null;
   }
 
-  const mapNode = renderRouteSvgMap(stops, insightsByStop, state.selectedStopId, (stopId) => {
+  const mapNode = renderRouteFlowchart(stops, insightsByStop, spendByStop, trip.baseCurrency, state.selectedStopId, (stopId) => {
     state.selectedStopId = stopId;
     renderRouteView(container, handlers);
   });
@@ -227,27 +236,28 @@ export function renderRouteView(container, handlers) {
             ? el('div', { className: 'stop-actions', onClick: (e) => e.stopPropagation() },
                 el('button', {
                   type: 'button', className: 'btn btn-ghost btn-sm', disabled: isFirst,
-                  title: 'Move stop earlier', onClick: () => handlers.onMoveStop(idx, idx - 1), textContent: '↑'
-                }),
+                  title: 'Move stop earlier', 'aria-label': `Move ${stop.name} earlier`,
+                  onClick: () => handlers.onMoveStop(idx, idx - 1)
+                }, icon('arrowUp', 14)),
                 el('button', {
                   type: 'button', className: 'btn btn-ghost btn-sm', disabled: isLast,
-                  title: 'Move stop later', onClick: () => handlers.onMoveStop(idx, idx + 1), textContent: '↓'
-                }),
+                  title: 'Move stop later', 'aria-label': `Move ${stop.name} later`,
+                  onClick: () => handlers.onMoveStop(idx, idx + 1)
+                }, icon('arrowDown', 14)),
                 el('button', {
                   type: 'button', className: 'btn btn-secondary btn-sm',
-                  onClick: () => openStopModal({ mode: 'add', insertAt: idx + 1, stopsCount: stops.length, onSubmit: handlers.onAddStop }),
-                  textContent: '+ After'
-                }),
+                  onClick: () => openStopModal({ mode: 'add', insertAt: idx + 1, stopsCount: stops.length, onSubmit: handlers.onAddStop })
+                }, icon('plus', 13), 'After'),
                 el('button', {
                   type: 'button', className: 'btn btn-ghost btn-sm',
-                  onClick: () => openStopModal({ mode: 'edit', stop, onSubmit: (payload) => handlers.onUpdateStop(stop.id, payload) }),
-                  textContent: 'Edit'
-                }),
+                  onClick: () => openStopModal({ mode: 'edit', stop, onSubmit: (payload) => handlers.onUpdateStop(stop.id, payload) })
+                }, icon('edit', 13), 'Edit'),
                 stops.length > 2
                   ? el('button', {
                       type: 'button', className: 'btn btn-danger btn-sm',
-                      onClick: () => handlers.onDeleteStop(stop.id), textContent: 'Remove'
-                    })
+                      'aria-label': `Remove ${stop.name}`,
+                      onClick: () => handlers.onDeleteStop(stop.id)
+                    }, icon('trash', 13))
                   : null
               )
             : null
@@ -268,9 +278,11 @@ export function renderRouteView(container, handlers) {
         )
       );
 
+      const activeModeId = stop.travelModeToNext || 'car';
       timelineItems.push(
         el('div', { className: 'leg-connector' },
-          el('div', { className: 'xs' },
+          el('div', { className: 'xs', style: 'display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;' },
+            icon(activeModeId, 14),
             el('strong', { textContent: `${stop.name} → ${nextStop.name}` }),
             legInfo?.distanceKm ? el('span', { className: 'muted', textContent: ` · ~${legInfo.distanceKm} km (${legInfo.durationLabel})` }) : null
           ),
@@ -285,6 +297,8 @@ export function renderRouteView(container, handlers) {
 
   const selectedStop = stops.find((s) => s.id === state.selectedStopId);
   const selectedInsight = selectedStop ? insightsByStop.get(selectedStop.id) : null;
+  const stopPlansCount = selectedStop ? plannerItems.filter((p) => p.stopId === selectedStop.id).length : 0;
+  const stopSpent = selectedStop ? (spendByStop.get(selectedStop.id) || 0) : 0;
 
   const insightPanel = el('div', { className: 'card' },
     el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;' },
@@ -297,7 +311,11 @@ export function renderRouteView(container, handlers) {
     ),
     selectedInsight
       ? el('div', { className: 'mt-sm' },
-          el('p', { className: 'xs muted', textContent: selectedInsight.source === 'gemini+curated' ? 'AI + Curated Stop Intelligence' : 'Built-in Curated Stop Intelligence' }),
+          el('div', { style: 'display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.45rem;' },
+            el('span', { className: 'pill pill-primary', textContent: selectedInsight.source === 'gemini+curated' ? 'AI + Curated' : 'Curated Guide' }),
+            stopSpent > 0 ? el('span', { className: 'meta-chip', textContent: `Spent: ${formatMoney(stopSpent, trip.baseCurrency)}` }) : null,
+            stopPlansCount > 0 ? el('span', { className: 'meta-chip', textContent: `${stopPlansCount} planned` }) : null
+          ),
           el('h3', { className: 'mt-sm', textContent: 'Places to Visit' }),
           el('ul', { className: 'small' }, selectedInsight.places.map((p) => el('li', { textContent: p }))),
           el('h3', { className: 'mt-sm', textContent: 'Local Food & Dining' }),
@@ -319,10 +337,16 @@ export function renderRouteView(container, handlers) {
       : el('p', { className: 'muted small', textContent: 'Select any stop to view food & sightseeing tips.' })
   );
 
+  const routeMetaSummary = [
+    `${stops.length} stops`,
+    totalKm > 0 ? `~${totalKm} km est.` : null,
+    totalStayHours > 0 ? `${totalStayHours}h stay` : null
+  ].filter(Boolean).join(' · ');
+
   const routeCard = el('div', { className: 'card' },
     el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;margin-bottom:0.8rem;' },
       el('div', {},
-        el('h2', { textContent: `Multi-Stop Itinerary (${stops.length} stops)` }),
+        el('h2', { textContent: `Multi-Stop Itinerary (${routeMetaSummary})` }),
         el('p', { className: 'xs muted', textContent: 'Click any stop for local food & sightseeing tips, or adjust travel modes between legs.' })
       ),
       canEdit

@@ -1,17 +1,17 @@
 /**
- * Explicit database migration & demo seed CLI script (`npm run db:migrate`).
+ * Explicit database migration CLI script (`npm run db:migrate`).
  */
 
 import { createDatabaseAdapter, TripRepository } from '../src/db/repository.js';
-import { ensureDemoTripSeeded } from '../src/db/seed-demo.js';
+import { loadLocalEnv } from '../src/server/env.js';
 
 async function main() {
+  loadLocalEnv();
   const adapter = createDatabaseAdapter();
   const repo = new TripRepository(adapter);
   try {
     await repo.migrate();
-    await ensureDemoTripSeeded(repo);
-    console.log(`Migrations and demo trip ready (${adapter.kind}).`);
+    console.log(`Database migrations ready (${adapter.kind}).`);
   } finally {
     await adapter.close();
   }

@@ -1,10 +1,13 @@
 /**
  * Stop insights and travel-time estimation service.
- * Uses deterministic curated data by default and optional LLM suggestions (never for money math).
+ * Uses deterministic curated data by default and bounded-cache optional LLM suggestions (never for money math).
  */
 
 import { cleanText } from '../shared/validation.js';
 import { estimateLegTravel, getStopInsight } from '../shared/travel-guide.js';
+
+const AI_TIPS_CACHE = new Map();
+const MAX_CACHE_ENTRIES = 100;
 
 /**
  * Fetches optional AI travel tips when GEMINI_API_KEY is configured,
@@ -15,6 +18,12 @@ import { estimateLegTravel, getStopInsight } from '../shared/travel-guide.js';
 async function tryOptionalLlmTips(stopName, fallback) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return { ...fallback, source: 'curated' };
+
+  const cacheKey = stopName.toLowerCase().trim();
+  const cached = AI_TIPS_CACHE.get(cacheKey);
+  if (cached) {
+    return { ...fallback, ...cached, source: 'gemini+curated' };
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3500);
@@ -35,13 +44,17 @@ async function tryOptionalLlmTips(stopName, fallback) {
     const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
     const parsed = JSON.parse(rawText);
     if (Array.isArray(parsed?.places) && Array.isArray(parsed?.foods) && typeof parsed?.tip === 'string') {
-      return {
-        ...fallback,
+      const entry = {
         places: parsed.places.slice(0, 3).map((s) => cleanText(String(s), 60)),
         foods: parsed.foods.slice(0, 3).map((s) => cleanText(String(s), 60)),
-        tip: cleanText(parsed.tip, 180),
-        source: 'gemini+curated'
+        tip: cleanText(parsed.tip, 180)
       };
+      if (AI_TIPS_CACHE.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = AI_TIPS_CACHE.keys().next().value;
+        AI_TIPS_CACHE.delete(oldestKey);
+      }
+      AI_TIPS_CACHE.set(cacheKey, entry);
+      return { ...fallback, ...entry, source: 'gemini+curated' };
     }
   } catch {
     // Graceful fallback to offline guide when API quota/network fails.
@@ -53,25 +66,25 @@ async function tryOptionalLlmTips(stopName, fallback) {
 
 /**
  * Returns stop insights and leg estimates for a trip's stops.
+ * Runs optional AI enrichments concurrently for uncached stops.
  * @param {Array<{ id: string, name: string, travelModeToNext: string }>} stops
  * @param {boolean} allowAi
  */
 export async function buildRouteInsights(stops, allowAi = false) {
-  const stopInsights = [];
-  for (let i = 0; i < stops.length; i++) {
-    const stop = stops[i];
-    const base = getStopInsight(stop.name, i);
-    const enriched = allowAi && i < 6 ? await tryOptionalLlmTips(stop.name, base) : { ...base, source: 'curated' };
-    const nextStop = stops[i + 1];
-    const legEstimate = nextStop
-      ? estimateLegTravel(stop.name, nextStop.name, stop.travelModeToNext || 'car')
-      : null;
+  return Promise.all(
+    stops.map(async (stop, i) => {
+      const base = getStopInsight(stop.name, i);
+      const enriched = allowAi && i < 6 ? await tryOptionalLlmTips(stop.name, base) : { ...base, source: 'curated' };
+      const nextStop = stops[i + 1];
+      const legEstimate = nextStop
+        ? estimateLegTravel(stop.name, nextStop.name, stop.travelModeToNext || 'car')
+        : null;
 
-    stopInsights.push({
-      stopId: stop.id,
-      ...enriched,
-      legToNext: legEstimate
-    });
-  }
-  return stopInsights;
+      return {
+        stopId: stop.id,
+        ...enriched,
+        legToNext: legEstimate
+      };
+    })
+  );
 }

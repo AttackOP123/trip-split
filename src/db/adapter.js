@@ -33,18 +33,46 @@ function bindSqliteParams(sql, params) {
   return { sql: transformed, params: ordered };
 }
 
+function buildPgPoolConfig(pgUrl) {
+  const isLocal = pgUrl.includes('localhost') || pgUrl.includes('127.0.0.1');
+  let cleanUrl = pgUrl;
+  let ssl = isLocal ? false : { rejectUnauthorized: false };
+  try {
+    const parsed = new URL(pgUrl);
+    const mode = parsed.searchParams.get('sslmode');
+    if (mode === 'disable') {
+      ssl = false;
+    } else if (mode && !isLocal) {
+      // Remove sslmode query param so pg-connection-string does not override ssl.rejectUnauthorized
+      parsed.searchParams.delete('sslmode');
+      parsed.searchParams.delete('uselibpqcompat');
+      cleanUrl = parsed.toString();
+    }
+  } catch {
+    // Keep original connection string if URL parsing fails
+  }
+  return {
+    connectionString: cleanUrl,
+    ssl,
+    max: process.env.NETLIFY ? 3 : 8,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 8000
+  };
+}
+
 /**
- * Opens either a PostgreSQL pool (when DATABASE_URL / NETLIFY_DB_URL is present)
+ * Opens either a PostgreSQL pool (when DATABASE_URL / SUPABASE_DB_URL / NETLIFY_DB_URL is present)
  * or a local SQLite database file.
  */
 export function createDatabaseAdapter(options = {}) {
-  const pgUrl = options.connectionString ?? process.env.DATABASE_URL ?? process.env.NETLIFY_DB_URL ?? '';
+  const pgUrl =
+    options.connectionString ??
+    process.env.DATABASE_URL ??
+    process.env.SUPABASE_DB_URL ??
+    process.env.NETLIFY_DB_URL ??
+    '';
   if (pgUrl) {
-    const pool = new Pool({
-      connectionString: pgUrl,
-      ssl: pgUrl.includes('localhost') || pgUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
-      max: 8
-    });
+    const pool = new Pool(buildPgPoolConfig(pgUrl));
 
     return {
       kind: 'postgres',
@@ -88,7 +116,7 @@ export function createDatabaseAdapter(options = {}) {
     const { sql, params } = bindSqliteParams(rawSql, rawParams);
     const stmt = db.prepare(sql);
     const trimmed = sql.trimStart().toUpperCase();
-    if (trimmed.startsWith('SELECT') || trimmed.includes('RETURNING')) {
+    if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
       return { rows: stmt.all(...params) };
     }
     const info = stmt.run(...params);
@@ -136,7 +164,7 @@ export function mapTripRow(r) {
     baseCurrency: r.base_currency,
     budgetMinor: Number(r.budget_minor || 0),
     status: r.status,
-    isDemo: Boolean(r.is_demo),
+    inviteEnabled: r.invite_enabled === undefined ? true : Boolean(r.invite_enabled),
     version: Number(r.version),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -148,6 +176,7 @@ export function mapMemberRow(r) {
   return {
     id: r.id,
     tripId: r.trip_id,
+    userId: r.user_id || null,
     name: r.name,
     role: r.role,
     status: r.status,
@@ -176,6 +205,17 @@ export function mapStopRow(r) {
   };
 }
 
+function parseSectionsJson(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export function mapExpenseRow(r, splits) {
   return {
     id: r.id,
@@ -192,10 +232,53 @@ export function mapExpenseRow(r, splits) {
     isFixedCost: Boolean(r.is_fixed_cost),
     adminOverride: Boolean(r.admin_override),
     stopId: r.stop_id || null,
+    venueName: r.venue_name || '',
+    sections: parseSectionsJson(r.sections_json),
     notes: r.notes || '',
     createdBy: r.created_by || null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     splits
+  };
+}
+
+export function mapPlannerItemRow(r) {
+  return {
+    id: r.id,
+    tripId: r.trip_id,
+    stopId: r.stop_id || null,
+    kind: r.kind,
+    title: r.title,
+    estimatedMinor: Number(r.estimated_minor || 0),
+    status: r.status,
+    notes: r.notes || '',
+    createdBy: r.created_by || null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  };
+}
+
+export function mapSettlementPaymentRow(r) {
+  return {
+    id: r.id,
+    tripId: r.trip_id,
+    fromMemberId: r.from_member_id,
+    toMemberId: r.to_member_id,
+    amountMinor: Number(r.amount_minor || 0),
+    method: r.method || 'upi',
+    note: r.note || '',
+    paidAt: r.paid_at,
+    createdBy: r.created_by || null,
+    createdAt: r.created_at
+  };
+}
+
+export function mapUserRow(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    email: r.email,
+    upiId: r.upi_id || '',
+    createdAt: r.created_at
   };
 }

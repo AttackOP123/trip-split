@@ -1,28 +1,30 @@
 /**
- * TripSplit frontend entry point: All Trips Dashboard (Ongoing & Past), Create Trip modal,
- * Join Flow, ETag live polling, and 5-tab Trip Workspace coordination.
+ * TripSplit frontend entry point: User Accounts, My Trips Dashboard, Create/Edit Trip modals,
+ * Join Flow, non-destructive ETag live polling, and 5-tab Trip Workspace coordination.
  */
 
-import { MEMBER_ROLES, TRIP_STATUS } from '/shared/constants.js';
-import { normalizeJoinCode } from '/shared/validation.js';
+import { MEMBER_ROLES, MEMBER_STATUS, TRIP_STATUS } from '/shared/constants.js';
+import { formatJoinCode, normalizeJoinCode } from '/shared/validation.js';
 import { api, ApiError } from './api-client.js';
-import { closeModal, copyToClipboard, el, formatMoney, mount, showToast } from './dom.js';
-import { applyTheme, getPreferredTheme, saveSession, state } from './store.js';
-import { openCreateTripModal, openJoinModal, renderTripsDirectory } from './lobby-view.js';
+import { avatarBadge, closeModal, copyToClipboard, el, formatMoney, mount, showToast } from './dom.js';
+import { applyTheme, clearAuthToken, getAuthToken, getPreferredTheme, state } from './store.js';
+import { openAuthModal, openProfileModal, renderAuthLandingCard } from './auth-view.js';
+import { openCreateTripModal, openEditTripModal, openJoinModal, renderTripsDirectory } from './lobby-view.js';
 import { renderRouteView } from './route-view.js';
 import { renderPlannerView } from './planner-view.js';
 import { renderExpenseView } from './expense-view.js';
 import { renderMembersView } from './members-view.js';
 import { renderSettlementView } from './settlement-view.js';
+import { createWorkspaceHandlers } from './trip-handlers.js';
 
 let pollTimer = null;
 
 function getTripCodeFromUrl() {
   const url = new URL(window.location.href);
   const queryCode = url.searchParams.get('trip');
-  if (queryCode) return queryCode.trim().toUpperCase();
+  if (queryCode) return normalizeJoinCode(queryCode) || queryCode.trim().toUpperCase();
   const pathMatch = url.pathname.match(/^\/trip\/([A-Za-z0-9_-]+)$/);
-  return pathMatch ? pathMatch[1].toUpperCase() : null;
+  return pathMatch ? (normalizeJoinCode(pathMatch[1]) || pathMatch[1].toUpperCase()) : null;
 }
 
 function setUrlTripCode(code) {
@@ -33,6 +35,75 @@ function setUrlTripCode(code) {
   window.history.pushState({}, '', url);
 }
 
+function isUserActivelyEditingForm() {
+  const dialog = document.getElementById('app-dialog');
+  if (dialog?.open) return true;
+  const active = document.activeElement;
+  if (!active) return false;
+  const inWorkspace = document.getElementById('trip-view')?.contains(active);
+  return Boolean(inWorkspace && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
+}
+
+function renderAuthHeader() {
+  const slot = document.getElementById('auth-header-slot');
+  if (!slot) return;
+  if (state.user) {
+    mount(
+      slot,
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        onClick: () => openProfileModal(state.user, () => {
+          renderAuthHeader();
+          if (state.activeCode) loadTrip(state.activeCode, { updateHistory: false });
+        })
+      }, avatarBadge(state.user.name, 0), el('span', { textContent: state.user.name })),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        onClick: async () => {
+          try { await api.auth.logout(); } catch { /* ignore */ }
+          clearAuthToken();
+          state.user = null;
+          state.pendingJoinCode = null;
+          state.allTrips = [];
+          renderAuthHeader();
+          showToast('Signed out.');
+          await showLobby();
+        },
+        textContent: 'Sign Out'
+      })
+    );
+  } else {
+    mount(
+      slot,
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        onClick: () => openAuthModal('login', onAuthSuccess),
+        textContent: 'Sign In'
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary btn-sm',
+        onClick: () => openAuthModal('register', onAuthSuccess),
+        textContent: 'Register'
+      })
+    );
+  }
+}
+
+async function onAuthSuccess() {
+  renderAuthHeader();
+  const targetCode = state.pendingJoinCode || state.activeCode;
+  state.pendingJoinCode = null;
+  if (targetCode) {
+    await loadTrip(targetCode, { updateHistory: true });
+  } else {
+    await showLobby();
+  }
+}
+
 function renderKpis(snap) {
   const kpiStrip = document.getElementById('kpi-strip');
   const { trip, analytics, stops } = snap;
@@ -41,167 +112,108 @@ function renderKpis(snap) {
   const cards = [
     el('div', { className: 'kpi-box' }, el('div', { className: 'xs muted', textContent: 'Total Spend' }), el('div', { className: 'kpi-value', textContent: formatMoney(analytics.totalMinor, trip.baseCurrency) })),
     el('div', { className: 'kpi-box' }, el('div', { className: 'xs muted', textContent: 'Avg / Person' }), el('div', { className: 'kpi-value', textContent: formatMoney(analytics.perPersonAverageMinor, trip.baseCurrency) })),
-    el('div', { className: 'kpi-box' }, el('div', { className: 'xs muted', textContent: 'Stops & Items' }), el('div', { className: 'kpi-value', textContent: `${stops.length} stops · ${analytics.expenseCount} bills` }))
+    el('div', { className: 'kpi-box' }, el('div', { className: 'xs muted', textContent: 'Stops & Bills' }), el('div', { className: 'kpi-value', textContent: `${stops.length} stops · ${analytics.expenseCount} bills` }))
   ];
 
   if (viewerStat) {
     cards.push(
       el('div', { className: 'kpi-box' },
-        el('div', { className: 'xs muted', textContent: `Your Net (${viewerStat.name})` }),
+        el('div', { className: 'xs muted', textContent: `Your Net (${viewerStat.displayName || viewerStat.name})` }),
         el('div', {
           className: `kpi-value ${viewerStat.netMinor > 0 ? 'text-positive' : viewerStat.netMinor < 0 ? 'text-negative' : ''}`,
           textContent: viewerStat.netMinor > 0 ? `+${formatMoney(viewerStat.netMinor, trip.baseCurrency)}` : formatMoney(viewerStat.netMinor, trip.baseCurrency)
         })
       )
     );
-  } else if (trip.budgetMinor > 0) {
+  }
+
+  if (trip.budgetMinor > 0) {
+    const pct = analytics.budgetUsedPercent;
+    const fillWidth = Math.min(100, pct);
+    const over = pct > 100;
     cards.push(
-      el('div', { className: 'kpi-box' }, el('div', { className: 'xs muted', textContent: 'Budget Used' }), el('div', { className: 'kpi-value', textContent: `${analytics.budgetUsedPercent}%` }))
+      el('div', { className: 'kpi-box' },
+        el('div', { className: 'xs muted', textContent: `Budget (${formatMoney(trip.budgetMinor, trip.baseCurrency)})` }),
+        el('div', { className: `kpi-value ${over ? 'text-negative' : ''}`, textContent: `${pct}% used` }),
+        el('div', {
+          className: 'progress-track',
+          role: 'progressbar',
+          'aria-label': 'Trip budget used percentage',
+          'aria-valuemin': 0,
+          'aria-valuemax': 100,
+          'aria-valuenow': fillWidth
+        },
+          el('div', { className: `progress-fill ${over ? 'is-over' : pct >= 80 ? 'is-warn' : ''}`, style: `width:${fillWidth}%;` })
+        )
+      )
     );
   }
+
   mount(kpiStrip, ...cards);
 }
 
-function renderSessionAndDemoBars(snap) {
-  const demoBar = document.getElementById('demo-switcher-bar');
-  const demoSelect = document.getElementById('demo-member-select');
+function renderSessionBar(snap) {
   const sessionBanner = document.getElementById('session-banner');
-
-  if (snap.trip.isDemo) {
-    demoBar.hidden = false;
-    mount(
-      demoSelect,
-      snap.members.map((m) =>
-        el('option', { value: m.id, selected: snap.viewer?.id === m.id }, `${m.name} (${m.role === 'admin' ? 'Admin' : m.status === 'left' ? 'Left Early' : 'Member'})`)
-      )
-    );
-  } else {
-    demoBar.hidden = true;
-  }
-
   if (snap.viewer) {
     mount(
       sessionBanner,
       el('span', { className: 'small' },
         el('span', { className: 'muted', textContent: 'Signed in as ' }),
-        el('strong', { textContent: snap.viewer.name }),
-        el('span', { className: 'pill pill-primary', style: 'margin-left:0.4rem;', textContent: snap.viewer.role === 'admin' ? 'Admin' : 'Member' })
+        el('strong', { textContent: snap.viewer.displayName || snap.viewer.name }),
+        el('span', { className: 'pill pill-primary', style: 'margin-left:0.4rem;', textContent: snap.viewer.role === 'admin' ? 'Admin' : 'Member' }),
+        snap.viewer.status === MEMBER_STATUS.LEFT ? el('span', { className: 'pill pill-warning', style: 'margin-left:0.35rem;', textContent: 'Left (Read-only)' }) : null
       )
     );
   } else {
+    const canJoin = snap.trip.status === TRIP_STATUS.ACTIVE && snap.trip.inviteEnabled !== false;
     mount(
       sessionBanner,
-      el('span', { className: 'small muted', textContent: 'Guest view (read-only).' }),
-      snap.trip.status === TRIP_STATUS.ACTIVE
+      el('span', { className: 'small muted', textContent: canJoin ? 'Guest view (read-only).' : 'Guest view (invites paused or trip closed).' }),
+      canJoin
         ? el('button', { type: 'button', className: 'btn btn-primary btn-sm', onClick: () => openJoinModal(snap.trip, applySnapshot), textContent: 'Join Trip' })
         : null
     );
   }
 }
 
-const handlers = {
-  async onAddStop(payload) {
-    const res = await api.addStop(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-    applySnapshot(res);
-    showToast(`Stop "${payload.name}" added.`);
-  },
-  async onUpdateStop(stopId, payload) {
-    const res = await api.updateStop(state.activeCode, stopId, { ...payload, expectedVersion: state.snapshot.trip.version });
-    applySnapshot(res);
-    showToast('Stop updated.');
-  },
-  async onChangeLegMode(stopId, travelModeToNext) {
-    try {
-      const res = await api.updateStop(state.activeCode, stopId, { travelModeToNext, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
-      showToast('Travel mode updated.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  async onMoveStop(fromIdx, toIdx) {
-    const stops = [...state.snapshot.stops];
-    if (toIdx < 0 || toIdx >= stops.length) return;
-    const [moved] = stops.splice(fromIdx, 1);
-    stops.splice(toIdx, 0, moved);
-    try {
-      const res = await api.reorderStops(state.activeCode, stops.map((s) => s.id), state.snapshot.trip.version);
-      applySnapshot(res);
-      showToast('Route order updated.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  async onDeleteStop(stopId) {
-    try {
-      const res = await api.deleteStop(state.activeCode, stopId, state.snapshot.trip.version);
-      applySnapshot(res);
-      showToast('Stop removed.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  async onRefreshAiInsights() {
-    try {
-      const res = await api.getTrip(state.activeCode, { allowAi: true });
-      if (res.data) {
-        applySnapshot(res.data, res.etag);
-        showToast('Stop tips refreshed.');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  },
-  async onAddExpense(payload) {
-    const res = await api.addExpense(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-    applySnapshot(res);
-    showToast(`Expense "${payload.title}" saved.`);
-  },
-  async onDeleteExpense(expenseId) {
-    try {
-      const res = await api.deleteExpense(state.activeCode, expenseId, state.snapshot.trip.version);
-      applySnapshot(res);
-      showToast('Expense deleted.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  async onAddPlannerItem(payload) {
-    const res = await api.addPlannerItem(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-    applySnapshot(res);
-    showToast(`Added "${payload.title}" to plan.`);
-  },
-  async onUpdatePlannerItem(itemId, patch) {
-    try {
-      const res = await api.updatePlannerItem(state.activeCode, itemId, { ...patch, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
-      showToast('Plan item updated.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  async onDeletePlannerItem(itemId) {
-    try {
-      const res = await api.deletePlannerItem(state.activeCode, itemId, state.snapshot.trip.version);
-      applySnapshot(res);
-      showToast('Plan item removed.');
-    } catch (err) {
-      await handleMutationError(err);
-    }
-  },
-  onConvertPlannerToExpense(draft) {
-    state.expenseDraft = draft;
-    state.activeTab = 'expenses';
-    renderActiveTab();
-  },
-  async onUpdateMember(memberId, patch) {
-    const res = await api.updateMember(state.activeCode, memberId, { ...patch, expectedVersion: state.snapshot.trip.version });
-    applySnapshot(res);
-    showToast('Member updated.');
+function updateTabBadges(snap) {
+  const counts = {
+    route: snap.stops?.length || 0,
+    planner: snap.plannerItems?.length || 0,
+    expenses: snap.expenses?.length || 0,
+    members: snap.members?.length || 0,
+    settlement: snap.analytics?.transfers?.length || 0
+  };
+  const labels = {
+    route: 'Route',
+    planner: 'Food & Plans',
+    expenses: 'Expenses',
+    members: 'Group',
+    settlement: 'Settlement'
+  };
+  for (const [key, label] of Object.entries(labels)) {
+    const btn = document.getElementById(`tab-${key}`);
+    if (!btn) continue;
+    mount(btn, label, el('span', { className: 'tab-count', textContent: String(counts[key]) }));
   }
-};
+}
+
+const handlers = createWorkspaceHandlers({
+  applySnapshot,
+  handleMutationError,
+  renderActiveTab,
+  setUrlTripCode
+});
 
 async function handleMutationError(err) {
+  if (err instanceof ApiError && err.status === 401) {
+    clearAuthToken();
+    state.user = null;
+    renderAuthHeader();
+    showToast('Session expired. Please sign in again.', 'error');
+    await showLobby();
+    return;
+  }
   if (err instanceof ApiError && err.status === 409 && err.payload?.snapshot) {
     applySnapshot(err.payload.snapshot);
     showToast('Updated by another member. Refreshed to latest version—please retry.', 'error');
@@ -211,6 +223,7 @@ async function handleMutationError(err) {
 }
 
 function renderActiveTab() {
+  state.pendingRemoteUpdate = false;
   const panels = {
     route: document.getElementById('panel-route'),
     planner: document.getElementById('panel-planner'),
@@ -230,13 +243,13 @@ function renderActiveTab() {
   else if (state.activeTab === 'planner') renderPlannerView(panels.planner, handlers);
   else if (state.activeTab === 'expenses') renderExpenseView(panels.expenses, handlers);
   else if (state.activeTab === 'members') renderMembersView(panels.members, handlers);
-  else if (state.activeTab === 'settlement') renderSettlementView(panels.settlement);
+  else if (state.activeTab === 'settlement') renderSettlementView(panels.settlement, handlers);
 }
 
-function applySnapshot(snap, etag = null) {
+function applySnapshot(snap, etag = null, { preserveActiveForm = false } = {}) {
   state.snapshot = snap;
   state.activeCode = snap.trip.joinCode;
-  if (etag) state.etag = etag;
+  state.etag = etag || null;
   state.lastSyncedAt = new Date();
 
   document.getElementById('lobby-view').hidden = true;
@@ -247,7 +260,6 @@ function applySnapshot(snap, etag = null) {
   headerName.hidden = false;
   headerName.textContent = snap.trip.name;
 
-  document.getElementById('sync-label').textContent = `Synced ${state.lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   document.getElementById('active-trip-title').textContent = snap.trip.name;
   document.getElementById('active-trip-meta').textContent =
     `${snap.trip.origin} → ${snap.trip.destination} · ${snap.trip.startDate} to ${snap.trip.endDate} · Base ${snap.trip.baseCurrency}`;
@@ -256,42 +268,77 @@ function applySnapshot(snap, etag = null) {
   statusBadge.textContent = snap.trip.status === TRIP_STATUS.CLOSED ? 'Settled' : 'Ongoing';
   statusBadge.className = `status-tag ${snap.trip.status === TRIP_STATUS.CLOSED ? 'status-closed' : 'status-active'}`;
 
-  document.getElementById('trip-code-badge').textContent = snap.trip.joinCode;
+  document.getElementById('trip-code-badge').textContent = formatJoinCode(snap.trip.joinCode);
   document.getElementById('trip-version-badge').textContent = `v${snap.trip.version}`;
 
-  const closeBtn = document.getElementById('toggle-close-trip-btn');
   const isAdmin = snap.viewer?.role === MEMBER_ROLES.ADMIN;
+  const editTripBtn = document.getElementById('edit-trip-btn');
+  editTripBtn.hidden = !(isAdmin && snap.trip.status === TRIP_STATUS.ACTIVE);
+
+  const closeBtn = document.getElementById('toggle-close-trip-btn');
   closeBtn.hidden = !isAdmin;
   closeBtn.textContent = snap.trip.status === TRIP_STATUS.CLOSED ? 'Reopen Trip' : 'Close & Settle';
 
-  renderSessionAndDemoBars(snap);
+  renderSessionBar(snap);
   renderKpis(snap);
+  updateTabBadges(snap);
+
+  const dot = document.querySelector('#sync-indicator .sync-dot');
+  const syncLabel = document.getElementById('sync-label');
+  if (preserveActiveForm && isUserActivelyEditingForm()) {
+    state.pendingRemoteUpdate = true;
+    if (dot) dot.classList.add('is-pending');
+    syncLabel.textContent = 'Updates ready';
+    return;
+  }
+
+  if (dot) dot.classList.remove('is-pending');
+  syncLabel.textContent = `Synced ${state.lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   renderActiveTab();
 }
 
 async function loadTrip(code, { updateHistory = true } = {}) {
-  try {
-    let res = await api.getTrip(code);
-    if (res.data?.trip?.isDemo && !res.data.viewer) {
-      const admin = res.data.members.find((m) => m.role === MEMBER_ROLES.ADMIN);
-      if (admin) {
-        const sessionRes = await api.demoSession(res.data.trip.joinCode, admin.id);
-        saveSession(res.data.trip.joinCode, { memberId: sessionRes.memberId, token: sessionRes.token });
-        res = { data: sessionRes, etag: null };
-      }
-    }
-    if (updateHistory) setUrlTripCode(res.data.trip.joinCode);
-    state.etag = res.etag;
-    if (res.data.trip.status === TRIP_STATUS.CLOSED) {
-      state.activeTab = 'settlement';
+  if (!state.user) {
+    state.pendingJoinCode = code;
+    showToast(`Sign in or register to open or join trip ${formatJoinCode(code)}.`);
+    if (document.getElementById('lobby-view').hidden || document.getElementById('auth-landing').hidden) {
+      await showLobby();
     } else {
-      state.activeTab = 'route';
+      document.querySelector('#auth-card-mount input')?.focus();
     }
+    return;
+  }
+  try {
+    const res = await api.getTrip(code);
+    if (updateHistory) setUrlTripCode(res.data.trip.joinCode);
+    state.selectedStopId = null;
+    state.plannerFilter = 'all';
+    state.activeTab = res.data.trip.status === TRIP_STATUS.CLOSED ? 'settlement' : 'route';
     applySnapshot(res.data, res.etag);
     startLivePolling();
   } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      clearAuthToken();
+      state.user = null;
+      state.pendingJoinCode = code;
+      renderAuthHeader();
+      showToast('Session expired. Please sign in again.', 'error');
+      await showLobby();
+      return;
+    }
+    if (err instanceof ApiError && err.status === 403 && err.payload?.requiresJoin) {
+      openJoinModal({ joinCode: code }, (joinedSnap) => {
+        setUrlTripCode(joinedSnap.trip.joinCode);
+        state.selectedStopId = null;
+        state.plannerFilter = 'all';
+        state.activeTab = joinedSnap.trip.status === TRIP_STATUS.CLOSED ? 'settlement' : 'route';
+        applySnapshot(joinedSnap);
+        startLivePolling();
+      });
+      return;
+    }
     showToast(err.message, 'error');
-    showLobby();
+    await showLobby();
   }
 }
 
@@ -301,7 +348,9 @@ function startLivePolling() {
     if (!state.activeCode || document.hidden) return;
     try {
       const res = await api.getTrip(state.activeCode, { useEtag: true });
-      if (!res.notModified && res.data) applySnapshot(res.data, res.etag);
+      if (!res.notModified && res.data) {
+        applySnapshot(res.data, res.etag, { preserveActiveForm: true });
+      }
     } catch {
       // Quiet on transient polling drops.
     }
@@ -314,29 +363,71 @@ async function showLobby() {
   state.snapshot = null;
   state.etag = null;
   setUrlTripCode(null);
+
   document.getElementById('lobby-view').hidden = false;
   document.getElementById('trip-view').hidden = true;
   document.getElementById('sync-indicator').hidden = true;
   document.getElementById('header-breadcrumb').hidden = true;
   document.getElementById('header-trip-name').hidden = true;
 
+  const authLanding = document.getElementById('auth-landing');
+  const dashShell = document.getElementById('dashboard-shell');
+
+  if (!state.user) {
+    authLanding.hidden = false;
+    dashShell.hidden = true;
+    renderAuthLandingCard(document.getElementById('auth-card-mount'), onAuthSuccess);
+    return;
+  }
+
+  authLanding.hidden = true;
+  dashShell.hidden = false;
   try {
     const { trips } = await api.listTrips();
     state.allTrips = trips || [];
     renderTripsDirectory(loadTrip);
-  } catch {
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      clearAuthToken();
+      state.user = null;
+      renderAuthHeader();
+      await showLobby();
+      return;
+    }
     showToast('Could not load trips list.', 'error');
   }
+}
+
+async function handleJoinCodeSubmit(inputEl) {
+  const code = normalizeJoinCode(inputEl.value);
+  if (!code) {
+    showToast('Enter a valid 4–16 character join code (e.g. K9P4-M2X8).', 'error');
+    return;
+  }
+  await loadTrip(code);
 }
 
 function wireEvents() {
   document.getElementById('nav-home-btn').addEventListener('click', showLobby);
   document.getElementById('back-to-trips-btn').addEventListener('click', showLobby);
+
   document.getElementById('open-create-trip-btn').addEventListener('click', () => {
     openCreateTripModal((created) => {
+      state.activeTab = 'route';
+      state.selectedStopId = null;
+      state.plannerFilter = 'all';
       setUrlTripCode(created.trip.joinCode);
       applySnapshot(created);
       startLivePolling();
+    });
+  });
+
+  document.getElementById('edit-trip-btn').addEventListener('click', () => {
+    if (!state.snapshot) return;
+    openEditTripModal(state.snapshot.trip, async (patch) => {
+      const res = await api.updateTrip(state.activeCode, { ...patch, expectedVersion: state.snapshot.trip.version });
+      applySnapshot(res);
+      showToast('Trip settings updated.');
     });
   });
 
@@ -362,37 +453,18 @@ function wireEvents() {
 
   document.getElementById('join-code-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const raw = document.getElementById('join-code-input').value;
-    const code = normalizeJoinCode(raw);
-    if (!code) {
-      showToast('Enter a valid 3–16 character join code (letters/numbers).', 'error');
-      return;
-    }
-    await loadTrip(code);
+    await handleJoinCodeSubmit(document.getElementById('join-code-input'));
   });
 
-  document.getElementById('demo-member-select').addEventListener('change', async (e) => {
-    if (!state.activeCode) return;
-    try {
-      const res = await api.demoSession(state.activeCode, e.target.value);
-      saveSession(state.activeCode, { memberId: res.memberId, token: res.token });
-      applySnapshot(res);
-      showToast(`Acting as ${res.viewer.name}.`);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  document.getElementById('guest-join-code-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await handleJoinCodeSubmit(document.getElementById('guest-join-code-input'));
   });
 
-  document.getElementById('reset-demo-btn').addEventListener('click', async () => {
-    if (!state.activeCode) return;
-    try {
-      const res = await api.resetDemo(state.activeCode);
-      saveSession(state.activeCode, { memberId: res.memberId, token: res.token });
-      applySnapshot(res);
-      showToast('Demo trip reset to original scenario.');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  document.getElementById('trip-code-badge').addEventListener('click', () => {
+    if (!state.snapshot) return;
+    const formatted = formatJoinCode(state.snapshot.trip.joinCode);
+    copyToClipboard(formatted, `Join code ${formatted} copied!`);
   });
 
   document.getElementById('copy-invite-btn').addEventListener('click', () => {
@@ -408,11 +480,8 @@ function wireEvents() {
       const res = isClosed
         ? await api.reopenTrip(state.activeCode, state.snapshot.trip.version)
         : await api.closeTrip(state.activeCode, state.snapshot.trip.version);
+      if (!isClosed) state.activeTab = 'settlement';
       applySnapshot(res);
-      if (!isClosed) {
-        state.activeTab = 'settlement';
-        renderActiveTab();
-      }
       showToast(isClosed ? 'Trip reopened.' : 'Trip closed & final settlement generated!');
     } catch (err) {
       await handleMutationError(err);
@@ -421,6 +490,11 @@ function wireEvents() {
 
   document.getElementById('manual-sync-btn').addEventListener('click', async () => {
     if (!state.activeCode) return;
+    if (state.pendingRemoteUpdate && state.snapshot) {
+      applySnapshot(state.snapshot, state.etag);
+      showToast('Applied latest updates.');
+      return;
+    }
     try {
       const res = await api.getTrip(state.activeCode, { useEtag: true });
       if (res.notModified) showToast('Already up to date.');
@@ -440,14 +514,15 @@ function wireEvents() {
       renderActiveTab();
     });
     btn.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight') {
+      let targetIdx = -1;
+      if (e.key === 'ArrowRight') targetIdx = (idx + 1) % tabBtns.length;
+      else if (e.key === 'ArrowLeft') targetIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (e.key === 'Home') targetIdx = 0;
+      else if (e.key === 'End') targetIdx = tabBtns.length - 1;
+      if (targetIdx >= 0) {
         e.preventDefault();
-        tabBtns[(idx + 1) % tabBtns.length].click();
-        tabBtns[(idx + 1) % tabBtns.length].focus();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        tabBtns[(idx - 1 + tabBtns.length) % tabBtns.length].click();
-        tabBtns[(idx - 1 + tabBtns.length) % tabBtns.length].focus();
+        tabBtns[targetIdx].click();
+        tabBtns[targetIdx].focus();
       }
     });
   });
@@ -463,11 +538,19 @@ async function init() {
   applyTheme(getPreferredTheme());
   wireEvents();
 
+  if (getAuthToken()) {
+    try {
+      const me = await api.auth.me();
+      state.user = me.user;
+    } catch {
+      clearAuthToken();
+      state.user = null;
+    }
+  }
+  renderAuthHeader();
+
   try {
-    const health = await api.health();
-    const pill = document.getElementById('db-status-pill');
-    pill.hidden = false;
-    pill.textContent = health.db === 'postgres' ? 'PostgreSQL' : 'SQLite';
+    await api.health();
   } catch (err) {
     showToast(err.message || 'Database connection unavailable.', 'error');
   }

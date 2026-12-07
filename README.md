@@ -2,107 +2,72 @@
 
 **Collaborative Group Trip Planner with Multi-Stop Routes and Smart Expense Settlement**
 
-TripSplit solves the real-world chaos of group travel where itineraries evolve mid-trip, friends join late or leave early, travel modes vary leg-by-leg, and expenses accumulate across bookings and daily spends.
+TripSplit is a production-ready collaborative travel workspace where groups register accounts, plan dynamic multi-stop itineraries with per-leg travel modes, track shared expenses with automatic late-joiner and early-leaver fairness, and settle up in minimal transfers.
 
 ---
 
-## Vertical & Problem Statement Alignment
-- **Problem Vertical:** Group Travel Collaboration & Deterministic Shared Expense Settlement
-- **Core Workflow:**
-  1. **Plan:** Build a shared multi-stop route (`Origin → Stops → Destination`) with per-leg travel modes (`car`, `bus`, `train`, `flight`, `bike`, `walk`), arrival/departure timings, stay duration, and notes. Insert, edit, or reorder stops anytime—even in the middle of an ongoing trip.
-  2. **Collaborate:** Invite friends via a shareable link or 6-character join code. Multiple users view and edit the same persisted trip with live `ETag`-cached polling sync and optimistic concurrency (`version` conflict detection). Includes `Trip Admin` and `Member` roles.
-  3. **Track:** Log fixed upfront costs (hotel bookings, tickets) and day-to-day expenses with `Equal` or `Exact` splits, automatic late-joiner/early-leaver filtering, Admin overrides, and exact integer minor-unit rounding.
-  4. **Settle:** View live net balances, close the trip for end-of-trip analytics charts (category donut, day-wise spend trend, paid vs. consumed comparison), and get a minimized settlement plan that eliminates circular debts.
+## Core Workflow
+1. **Register & Authenticate:** Users create an account (`scrypt` salted password hashing + bearer session persistence) or jump directly into an invited trip via a shareable link or join code.
+2. **Plan:** Build a shared multi-stop route (`Origin → Stops → Destination`) with per-leg travel modes (`car`, `bus`, `train`, `flight`, `bike`, `walk`), arrival/departure timings, stay duration, and notes. Insert, edit, or reorder stops anytime.
+3. **Collaborate:** Invite friends via a shareable link or 8-character CSPRNG join code (`XXXX-XXXX`). Trip Admins can pause/resume invites or rotate join codes anytime to revoke old links. Live `ETag`-cached polling + optimistic concurrency (`version` + `409 Conflict`) protect simultaneous edits.
+4. **Track:** Log fixed upfront costs and daily expenses with **Hotel / Restaurant / Cab / Place Name** tracking, `Equal`, `Weighted Shares`, `Exact`, or **By Sections** (mixing Automatic + Manual splits within one bill), automatic late-joiner/early-leaver filtering, Admin overrides, personal lent/owes impact badges, and exact integer minor-unit rounding.
+5. **Settle:** View live net balances, close the trip for end-of-trip analytics charts (category donut, day-wise spend trend, paid vs. consumed comparison, spend by route stop), get a minimized settlement plan eliminating circular debts, and record actual repayments with 1-click **Mark Paid**.
 
 ---
 
-## Tech Stack & Open-Source Dependencies
-- **Frontend:** Vanilla HTML5, CSS3 design system (light/dark themes, mobile-first, `prefers-contrast` & `prefers-reduced-motion` support), ES Modules, accessible SVG charts & interactive SVG route map (zero frontend framework or CDN dependencies).
-- **Backend & Serverless Adapter:** Node.js 22+ HTTP server (`src/server/index.js`) + Netlify Functions adapter (`netlify/functions/api.mjs`) sharing a unified Web `Request`/`Response` API router (`src/api/router.js`).
-- **Database:** PostgreSQL (`pg` v8.23.1) for production (`DATABASE_URL` — compatible with Neon, Supabase, Render Postgres, or Netlify DB) + built-in `node:sqlite` for zero-config local development and automated tests.
-- **Declared Dependencies:** `pg` (PostgreSQL client). All tests, linting, and static bundling use Node.js built-ins.
+## Tech Stack & Security
+- **Frontend:** Vanilla HTML5, CSS3 design system (light/dark themes, mobile-first, `prefers-contrast` & `prefers-reduced-motion` support), ES Modules, custom vector SVG icons, accessible SVG analytics charts & interactive SVG route flowchart (zero frontend framework or external CDN dependencies).
+- **Backend & Serverless Adapter:** Node.js 22+ HTTP server (`src/server/index.js`) + Netlify Functions adapter (`netlify/functions/api.mjs`) sharing a unified Web `Request`/`Response` API router (`src/api/router.js` + `src/api/trip-routes.js`).
+- **Database:** PostgreSQL (`pg` v8.23.1) for production (`DATABASE_URL` / `SUPABASE_DB_URL`) + built-in `node:sqlite` for zero-config local development and automated tests.
+- **Authentication & Join Codes:**
+  - User passwords hashed with `crypto.scryptSync` + 16-byte random salt and verified with `crypto.timingSafeEqual`.
+  - Join codes generated via `crypto.randomBytes(8)` over an unambiguous 32-character alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, excluding `0/O/1/I`, zero modulo bias, >1 trillion combinations), formatted as `XXXX-XXXX`, toggleable and rotatable by the Trip Admin.
 
 ---
 
 ## How Late-Joiner, Rounding & Debt-Simplification Logic Works
-
-### 1. Exact Minor-Unit Arithmetic & Rounding (`src/shared/validation.js`, `src/shared/settlement.js`)
-- Decimal inputs (e.g., `"2400.50"`) are parsed via string digit splitting directly into integer minor units (paise/cents) to eliminate IEEE-754 floating-point drift.
-- For an **Equal Split** of `totalMinor` across `n` participants, each participant receives `Math.floor(totalMinor / n)` and the remainder `totalMinor % n` distributes `+1` minor unit deterministically across the first `remainder` participants. Thus `sum(shares) === totalMinor` always holds down to the last cent/paisa.
-- **Self-pay handling:** When the payer is also included in the split, their net effect is `paidMinor - ownShareMinor`, so they never owe themselves.
-
-### 2. Late-Joiner & Early-Leaver Rule (`isMemberEligibleForExpense`)
-- Every member stores `joinedAt` (recorded when joining) and optional `leftAt` (recorded when marked left/inactive).
-- When logging an expense dated `expenseDate`:
-  - A member is **automatically eligible** only if `joinedAt <= expenseDate` and (`leftAt` is unset OR `expenseDate <= leftAt`).
-  - Late joiners (e.g., joining on Day 4) are **automatically excluded** from earlier Day 1 fixed hotel bookings and Day 2 dinners.
-  - Early leavers are **automatically excluded** from expenses after their exit date/time.
-  - **Admin Override:** Only an authenticated `Trip Admin` can toggle `adminOverride: true` to explicitly include an out-of-window member (flagged visibly on the expense).
-
-### 3. Minimal-Transaction Debt Simplification (`simplifyDebts`)
-1. Aggregate each member's `netMinor = paidMinor - consumedMinor` (`> 0` creditor, `< 0` debtor).
-2. **Exact-Pair Matching:** Settle any debtor whose debt exactly matches a creditor's credit in 1 transfer.
-3. **Greedy Min-Cash-Flow:** Iteratively match the largest remaining debtor with the largest remaining creditor for `min(debt, credit)` until all balances reach `0`.
-4. Circular debts (e.g., `A → B → C → A`) cancel out automatically (`0` transfers), and total transfers never exceed `N - 1`.
+- **Exact Minor-Unit Arithmetic:** Decimal inputs convert via string digit splitting into integer minor units (paise/cents). Tax and tip % scale via integer basis points. Remainders (`totalMinor % n`) distribute deterministically so `sum(shares) === totalMinor` always holds.
+- **Late-Joiner & Early-Leaver Guard:** Members are eligible only for expenses dated within `[joinedAt, leftAt]`. Admins can apply an explicit `adminOverride` when needed.
+- **Debt Simplification:** Exact-pair matching + greedy min-cash-flow eliminates circular debts (`A → B → C → A`) and guarantees at most `N - 1` transfers. Recorded settlement payments update live balances without inflating total trip spend.
 
 ---
 
-## Extra Features Implemented (Working on Live Deployment)
-1. **All Trips Directory (Ongoing & Past Settled Trips):** Dedicated dashboard organizing active journeys and completed trips with search, status filtering (`All`, `Ongoing`, `Past & Settled`), spend totals, and two pre-filled showcase trips: **`RAJ2026`** (*Rajasthan Explorer*, Ongoing with Day 4 late joiner Neha) and **`GOA2025`** (*Goa Coastal Weekend*, Past & Settled with Day 2 early leaver Tanya).
-2. **Collaborative Food, Stay, Activity & Checklist Planner (`Food & Plans`):** Plan restaurants, local dishes, hotel bookings, sightseeing, and shared packing checklists per stop, update status (`planned → booked → done`), and convert any planned meal or booking into an expense in 1 click.
-3. **Dining Tax/Tip % & Weighted Shares Splitting:** Split restaurant bills by portions/shares (`2x`, `1x`) with optional GST/VAT & tip percentages computed deterministically in integer minor units alongside Equal and Exact splits.
-4. **Interactive SVG Route Map & Curated Stop Guide:** Plots stops with leg travel-mode badges; clicking any stop displays Haversine distance/duration estimates, top places to visit, local foods, and travel tips (works 100% offline, with optional Gemini AI enrichment via `GEMINI_API_KEY`—strictly for tips, never money).
-5. **Multi-Currency Expense Conversion:** Log expenses in `INR`, `USD`, `EUR`, `GBP`, `AED`, `SGD`, `THB`, or `JPY` with editable conversion rates stored alongside base-currency minor units.
-6. **Optimistic Concurrency (`version` + `409 Conflict`) & Live `ETag`/`304` Sync:** Simultaneous edits are protected by transactional version checks and low-bandwidth conditional polling.
-7. **Before vs. After Debt-Simplification Metric & Exports:** Displays how many raw pairwise debts were eliminated, plus **WhatsApp Summary Copy**, **UPI Deep Links** (`upi://pay?...` for INR), **CSV Export** (with formula-injection protection), **JSON Export**, and **Print / PDF**.
-8. **Strict Input Validation & Hygiene:** Rejects impossible calendar dates (e.g., Feb 30), punctuation-only strings, malformed UPI IDs, negative/scientific-notation numbers, and `leftAt < joinedAt` transitions on both client and server.
+## Extra Features Implemented
+1. **User Registration, Login & Profile Management:** Full `scrypt`-backed accounts linking trips across devices, plus optional guest join-link access.
+2. **CSPRNG Join Codes with Admin Controls:** Unambiguous 8-character codes (`XXXX-XXXX`), Pause/Resume Invites toggle, and instant Rotate Code revocation.
+3. **One-Click "Mark Paid" Settlement Recording & Revert:** Record UPI, cash, or bank repayments (even after closing the trip) to track remaining balances live.
+4. **Sectioned Bill Splitting (Automatic + Manual) & Hotel/Place Tracking:** Record the hotel, restaurant, cab, or venue name on any expense, and split complex bills into multiple sections where each section independently uses **Auto (Equal)**, **Auto (Shares)**, or **Manual (Exact)** per-person splits.
+5. **In-Place Expense Editing, Quick-Split Presets & Personal Impact Badges:** Edit expenses, filter/search by title/venue/notes, view Splitwise-style `"Lent ₹..."` / `"You owe ₹..."` badges, and split evenly with 1 click.
+6. **Interactive Route Flowchart & Collaborative Planner (`Food & Plans`):** Chronological SVG route flowchart with per-leg travel modes, stay hours, and stop spend, plus shared food/stay/activity/checklist planning with 1-click expense conversion.
+7. **Multi-Currency, Tax/Tip % & 4 SVG Analytics Charts:** Supports `INR`, `USD`, `EUR`, `GBP`, `AED`, `SGD`, `THB`, `JPY` (0-decimal minor factor), plus Category Donut, Day Trend, Paid vs. Consumed, and Spend by Route Stop charts.
+8. **Exports & UPI Deep Links:** WhatsApp summary copy, `upi://pay` links, formula-injection-safe CSV export, JSON export, and Print/PDF.
 
 ---
 
 ## Local Setup & Commands
 
 ```bash
-# 1. Install dependencies (Node.js 22+ required)
 npm install
-
-# 2. Optional: configure environment variables
 cp .env.example .env
-
-# 3. Start local server (uses zero-config SQLite at .data/tripsplit.db by default)
 npm start
 # Open http://localhost:3000
 ```
 
 ### Verification Scripts
 ```bash
-npm run lint    # Syntax, XSS sink, secret scan, and modularity checks across all JS modules
-npm test        # Unit, 500-trial fuzz, SQLite persistence/concurrency, HTTP API/RBAC, and a11y tests
-npm run build   # Builds static Netlify publish directory at _site/
+npm run lint        # Syntax, XSS sink, secret scan, and modularity checks
+npm test            # Unit, 500-trial fuzz, SQLite persistence/concurrency, HTTP API/Auth/RBAC, and a11y tests
+npm run build       # Builds static Netlify publish directory at _site/
+npm run db:migrate  # Runs SQL migrations
 ```
 
 ---
 
-## Environment Variables (`.env.example`)
-| Variable | Required | Description |
-| --- | --- | --- |
-| `PORT` | No | HTTP server port for local/Render/Docker (`3000` default) |
-| `DATABASE_URL` | Prod | PostgreSQL connection string (Neon, Supabase, Render Postgres, Netlify DB). Omit locally to use SQLite |
-| `SQLITE_PATH` | No | Local SQLite file path (default `.data/tripsplit.db`) |
-| `SESSION_SECRET` | Recommended | HMAC secret for member session tokens |
-| `GEMINI_API_KEY` | No | Optional key for AI stop travel/food tips (falls back cleanly to built-in curated guide) |
-
----
-
-## Deployment Guide
-
-### Option 1: Netlify (Static `_site/` + Netlify Functions + Free Neon/Supabase PostgreSQL)
-1. Provision a free PostgreSQL database on [Neon](https://neon.tech) or [Supabase](https://supabase.com) (no billing/credit card required) and copy its `DATABASE_URL`.
-2. Push this repository to GitHub (single `main` branch).
-3. Import the repo in Netlify:
-   - **Build command:** `npm run lint && npm test && npm run build`
-   - **Publish directory:** `_site`
-   - **Functions directory:** `netlify/functions` (configured automatically in `netlify.toml`)
-4. In Netlify **Site configuration → Environment variables**, add `DATABASE_URL` (and optionally `SESSION_SECRET`) with **Functions** scope enabled, then trigger deploy. Migrations and the `RAJ2026` demo trip run automatically on first API request (or manually via `npm run db:migrate`).
-
-### Option 2: Render / Railway / Docker
-1. Create a Web Service from this repo (or `Dockerfile`), attach a PostgreSQL database, set `DATABASE_URL`, and use `npm start`.
+## Deploying with Supabase + Netlify
+1. **Supabase:** Create a project → click **Connect → URI** → select **Session Pooler** (`aws-0-<region>.pooler.supabase.com:5432`, IPv4-compatible for Netlify Functions). Copy the URI and replace `[YOUR-PASSWORD]`.
+2. **Netlify:** Import your GitHub repo (`_site` publish dir, `netlify/functions` functions dir, build command `npm run lint && npm test && npm run build`).
+3. **Environment Variables (Functions scope):**
+   - `DATABASE_URL` = your Supabase Session Pooler URI
+   - `SESSION_SECRET` = random 64-char hex secret (`openssl rand -hex 32`)
+   - `GEMINI_API_KEY` *(optional)* = Google AI Studio key for stop travel/food tips
+4. **Deploy:** Trigger deploy and verify `/api/health` returns `{"ok":true,"db":"postgres"}`.

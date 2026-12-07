@@ -7,14 +7,24 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabaseAdapter, TripRepository } from '../db/repository.js';
 import { handleApiRequest } from '../api/router.js';
+import { loadLocalEnv } from './env.js';
 import { createStaticHandler } from './static.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(HERE, '../../web');
 const SHARED_DIR = resolve(HERE, '../shared');
 
+const MAX_BODY_BYTES = 131_072;
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body too large (max 128 KB).');
+    this.status = 413;
+  }
+}
+
 /**
- * Converts a Node IncomingMessage into a standard Web Request.
+ * Converts a Node IncomingMessage into a standard Web Request with bounded body buffering.
  */
 async function toWebRequest(req) {
   const host = req.headers.host || 'localhost';
@@ -33,8 +43,21 @@ async function toWebRequest(req) {
     return new Request(url, { method, headers });
   }
 
+  const contentLength = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      req.destroy();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(chunk);
+  }
   return new Request(url, { method, headers, body: Buffer.concat(chunks) });
 }
 
@@ -70,9 +93,11 @@ export function createAppServer(options = {}) {
       }
       res.end(staticRes.body);
     } catch (err) {
-      res.statusCode = 500;
+      const status = Number(err?.status) || 500;
+      res.statusCode = status;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ error: err?.message || 'Server error' }));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(JSON.stringify({ error: status === 413 ? err.message : 'Server error' }));
     }
   });
 
@@ -81,9 +106,25 @@ export function createAppServer(options = {}) {
 
 const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isEntrypoint) {
+  loadLocalEnv();
   const port = Number(process.env.PORT || 3000);
   const { server, repo } = createAppServer();
-  server.listen(port, () => {
-    console.log(`TripSplit server running at http://localhost:${port} (db: ${repo.db.kind})`);
+  server.on('error', (err) => {
+    if (err?.code === 'EADDRINUSE') {
+      console.error(`Port ${port} is already in use. Stop the existing process or run with PORT=3001 npm start.`);
+      process.exit(1);
+    }
+    console.error('Server error:', err);
+    process.exit(1);
   });
+  repo.migrate()
+    .then(() => {
+      server.listen(port, () => {
+        console.log(`TripSplit server running at http://localhost:${port} (db: ${repo.db.kind})`);
+      });
+    })
+    .catch((err) => {
+      console.error('Database initialization failed:', err?.message || err);
+      process.exit(1);
+    });
 }

@@ -3,7 +3,7 @@
  * and built-in Node SQLite (zero-config local dev & automated tests).
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -13,31 +13,33 @@ import {
   createDatabaseAdapter,
   mapExpenseRow,
   mapMemberRow,
+  mapPlannerItemRow,
+  mapSettlementPaymentRow,
   mapStopRow,
   mapTripRow,
   toSqliteSql
 } from './adapter.js';
+import {
+  createAuthSessionRecord,
+  createUserRecord,
+  findUserBySessionHash,
+  findUserRecordByEmail,
+  findUserRecordById,
+  updateUserProfileRecord
+} from './user-queries.js';
+import { addSettlementPaymentRecord, deleteSettlementPaymentRecord } from './settlement-queries.js';
+import { addPlannerItemRecord, deletePlannerItemRecord, updatePlannerItemRecord } from './planner-queries.js';
+import { ensureUpgradeColumns } from './schema-upgrade.js';
 
 export { ConflictError, createDatabaseAdapter };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const MIGRATIONS_DIR = resolve(HERE, '../../migrations');
-
-function mapPlannerItemRow(r) {
-  return {
-    id: r.id,
-    tripId: r.trip_id,
-    stopId: r.stop_id || null,
-    kind: r.kind,
-    title: r.title,
-    estimatedMinor: Number(r.estimated_minor || 0),
-    status: r.status,
-    notes: r.notes || '',
-    createdBy: r.created_by || null,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at
-  };
-}
+const MIGRATIONS_DIR =
+  [
+    resolve(HERE, '../../migrations'),
+    resolve(process.cwd(), 'migrations'),
+    resolve(HERE, 'migrations')
+  ].find((dir) => existsSync(dir)) || resolve(HERE, '../../migrations');
 
 export class TripRepository {
   constructor(adapter) {
@@ -60,7 +62,19 @@ export class TripRepository {
         await this.db.query(toSqliteSql(stmt));
       }
     }
+    await ensureUpgradeColumns(this.db);
     this.migrated = true;
+  }
+
+  createUser(input) { return createUserRecord(this.db, input); }
+  findUserByEmail(email) { return findUserRecordByEmail(this.db, email); }
+  findUserById(userId) { return findUserRecordById(this.db, userId); }
+  updateUserProfile(userId, patch) { return updateUserProfileRecord(this.db, userId, patch); }
+  createAuthSession(input) { return createAuthSessionRecord(this.db, input); }
+  findUserBySessionTokenHash(tokenHash) { return findUserBySessionHash(this.db, tokenHash); }
+
+  async deleteAuthSession(tokenHash) {
+    await this.db.query('DELETE FROM auth_sessions WHERE token_hash = $1', [tokenHash]);
   }
 
   async findTripIdByCode(joinCode) {
@@ -69,7 +83,23 @@ export class TripRepository {
     return rows[0]?.id || null;
   }
 
-  async listRecentPublicTrips() {
+  async getTripHeaderAndMembers(joinCode) {
+    const code = String(joinCode || '').toUpperCase().trim();
+    const tripRes = await this.db.query('SELECT id, join_code, version FROM trips WHERE join_code = $1', [code]);
+    if (tripRes.rows.length === 0) return null;
+    const trip = tripRes.rows[0];
+    const membersRes = await this.db.query(
+      'SELECT id, user_id, token_hash FROM members WHERE trip_id = $1',
+      [trip.id]
+    );
+    return {
+      trip: { id: trip.id, joinCode: trip.join_code, version: Number(trip.version) },
+      members: membersRes.rows.map((r) => ({ id: r.id, userId: r.user_id || null, tokenHash: r.token_hash }))
+    };
+  }
+
+  async listTripsForUser(userId) {
+    if (!userId) return [];
     const { rows } = await this.db.query(
       `SELECT t.*,
               (SELECT COUNT(*) FROM members m WHERE m.trip_id = t.id) AS member_count,
@@ -77,8 +107,10 @@ export class TripRepository {
               (SELECT COUNT(*) FROM expenses e WHERE e.trip_id = t.id) AS expense_count,
               (SELECT COALESCE(SUM(e.amount_minor), 0) FROM expenses e WHERE e.trip_id = t.id) AS total_minor
        FROM trips t
+       INNER JOIN members me ON me.trip_id = t.id AND me.user_id = $1
        ORDER BY CASE WHEN t.status = 'active' THEN 0 ELSE 1 END, t.updated_at DESC
-       LIMIT 30`
+       LIMIT 50`,
+      [userId]
     );
     return rows.map((r) => ({
       ...mapTripRow(r),
@@ -95,7 +127,7 @@ export class TripRepository {
     if (tripRes.rows.length === 0) return null;
     const trip = mapTripRow(tripRes.rows[0]);
 
-    const [membersRes, stopsRes, expensesRes, splitsRes, itemsRes, logsRes] = await Promise.all([
+    const [membersRes, stopsRes, expensesRes, splitsRes, itemsRes, paymentsRes, logsRes] = await Promise.all([
       this.db.query('SELECT * FROM members WHERE trip_id = $1 ORDER BY joined_at ASC, created_at ASC', [trip.id]),
       this.db.query('SELECT * FROM stops WHERE trip_id = $1 ORDER BY position ASC', [trip.id]),
       this.db.query('SELECT * FROM expenses WHERE trip_id = $1 ORDER BY expense_date DESC, created_at DESC', [trip.id]),
@@ -106,6 +138,7 @@ export class TripRepository {
         [trip.id]
       ),
       this.db.query('SELECT * FROM trip_items WHERE trip_id = $1 ORDER BY created_at DESC', [trip.id]),
+      this.db.query('SELECT * FROM settlement_payments WHERE trip_id = $1 ORDER BY paid_at DESC, created_at DESC', [trip.id]),
       this.db.query('SELECT * FROM activity_logs WHERE trip_id = $1 ORDER BY created_at DESC LIMIT 40', [trip.id])
     ]);
 
@@ -126,6 +159,7 @@ export class TripRepository {
       stops: stopsRes.rows.map(mapStopRow),
       expenses: expensesRes.rows.map((e) => mapExpenseRow(e, splitsByExpense.get(e.id) || [])),
       plannerItems: itemsRes.rows.map(mapPlannerItemRow),
+      settlementPayments: paymentsRes.rows.map(mapSettlementPaymentRow),
       logs: logsRes.rows.map((l) => ({
         id: l.id,
         actorName: l.actor_name,
@@ -136,83 +170,7 @@ export class TripRepository {
     };
   }
 
-  async deleteTripById(tripId) {
-    await this.db.query('DELETE FROM trips WHERE id = $1', [tripId]);
-  }
-
-  async insertSeedTrip({ trip, members, stops, expenses, plannerItems = [], logs }) {
-    await this.db.withTransaction(async (tx) => {
-      await tx.query(
-        `INSERT INTO trips (id, join_code, name, origin, destination, start_date, end_date, base_currency, budget_minor, status, is_demo, version, created_at, updated_at, closed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-        [
-          trip.id, trip.joinCode, trip.name, trip.origin, trip.destination,
-          trip.startDate, trip.endDate, trip.baseCurrency, trip.budgetMinor,
-          trip.status, trip.isDemo ? 1 : 0, trip.version, trip.createdAt, trip.updatedAt, trip.closedAt
-        ]
-      );
-
-      for (const m of members) {
-        await tx.query(
-          `INSERT INTO members (id, trip_id, name, role, status, joined_at, left_at, token_hash, upi_id, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [m.id, trip.id, m.name, m.role, m.status, m.joinedAt, m.leftAt, m.tokenHash, m.upiId || '', m.createdAt]
-        );
-      }
-
-      for (const s of stops) {
-        await tx.query(
-          `INSERT INTO stops (id, trip_id, position, name, arrival_at, departure_at, duration_hours, notes, travel_mode_to_next, created_by, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-          [
-            s.id, trip.id, s.position, s.name, s.arrivalAt, s.departureAt,
-            s.durationHours, s.notes, s.travelModeToNext, s.createdBy, s.createdAt, s.updatedAt
-          ]
-        );
-      }
-
-      for (const e of expenses) {
-        await tx.query(
-          `INSERT INTO expenses (id, trip_id, title, amount_minor, original_amount_minor, original_currency, exchange_rate, category, expense_date, paid_by, split_type, is_fixed_cost, admin_override, stop_id, notes, created_by, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-          [
-            e.id, trip.id, e.title, e.amountMinor, e.originalAmountMinor, e.originalCurrency,
-            e.exchangeRate, e.category, e.expenseDate, e.paidBy, e.splitType,
-            e.isFixedCost ? 1 : 0, e.adminOverride ? 1 : 0, e.stopId, e.notes, e.createdBy, e.createdAt, e.updatedAt
-          ]
-        );
-        for (const sp of e.splits) {
-          await tx.query(
-            `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override)
-             VALUES ($1, $2, $3, $4)`,
-            [e.id, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0]
-          );
-        }
-      }
-
-      for (const item of plannerItems) {
-        await tx.query(
-          `INSERT INTO trip_items (id, trip_id, stop_id, kind, title, estimated_minor, status, notes, created_by, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-          [
-            item.id, trip.id, item.stopId || null, item.kind, item.title,
-            item.estimatedMinor || 0, item.status, item.notes || '', item.createdBy || null,
-            item.createdAt, item.updatedAt
-          ]
-        );
-      }
-
-      for (const l of logs) {
-        await tx.query(
-          `INSERT INTO activity_logs (id, trip_id, actor_name, action, detail, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [l.id, trip.id, l.actorName, l.action, l.detail, l.createdAt]
-        );
-      }
-    });
-  }
-
-  async createTrip({ tripInput, joinCode, adminTokenHash }) {
+  async createTrip({ tripInput, joinCode, adminTokenHash, userId = null, adminUpiId = '' }) {
     const now = new Date().toISOString();
     const tripId = `trip_${randomUUID().slice(0, 12)}`;
     const adminId = `mem_${randomUUID().slice(0, 12)}`;
@@ -221,8 +179,8 @@ export class TripRepository {
 
     await this.db.withTransaction(async (tx) => {
       await tx.query(
-        `INSERT INTO trips (id, join_code, name, origin, destination, start_date, end_date, base_currency, budget_minor, status, is_demo, version, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 1, $11, $11)`,
+        `INSERT INTO trips (id, join_code, invite_enabled, name, origin, destination, start_date, end_date, base_currency, budget_minor, status, version, created_at, updated_at)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $11)`,
         [
           tripId, joinCode, tripInput.name, tripInput.origin, tripInput.destination,
           tripInput.startDate, tripInput.endDate, tripInput.baseCurrency, tripInput.budgetMinor,
@@ -231,9 +189,9 @@ export class TripRepository {
       );
 
       await tx.query(
-        `INSERT INTO members (id, trip_id, name, role, status, joined_at, token_hash, upi_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8)`,
-        [adminId, tripId, tripInput.adminName, MEMBER_ROLES.ADMIN, MEMBER_STATUS.ACTIVE, `${tripInput.startDate}T00:00:00.000Z`, adminTokenHash, now]
+        `INSERT INTO members (id, trip_id, user_id, name, role, status, joined_at, token_hash, upi_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [adminId, tripId, userId, tripInput.adminName, MEMBER_ROLES.ADMIN, MEMBER_STATUS.ACTIVE, `${tripInput.startDate}T00:00:00.000Z`, adminTokenHash, adminUpiId, now]
       );
 
       await tx.query(
@@ -274,14 +232,81 @@ export class TripRepository {
     return currentVersion + 1;
   }
 
-  async addMember({ tripId, memberInput, tokenHash, actorName }) {
+  async _syncTripEndpoints(tx, tripId) {
+    const { rows } = await tx.query('SELECT name FROM stops WHERE trip_id = $1 ORDER BY position ASC', [tripId]);
+    if (rows.length >= 2) {
+      await tx.query('UPDATE trips SET origin = $1, destination = $2 WHERE id = $3', [
+        rows[0].name,
+        rows[rows.length - 1].name,
+        tripId
+      ]);
+    }
+  }
+
+  async setInviteEnabled({ tripId, inviteEnabled, expectedVersion, actorName }) {
+    await this.db.withTransaction(async (tx) => {
+      await tx.query('UPDATE trips SET invite_enabled = $1 WHERE id = $2', [inviteEnabled ? 1 : 0, tripId]);
+      await this._bumpVersionAndLog(tx, {
+        tripId,
+        expectedVersion,
+        actorName,
+        action: 'trip.invite_toggled',
+        detail: inviteEnabled ? 'Enabled invite link & join code' : 'Paused new joins via invite link'
+      });
+    });
+  }
+
+  async regenerateJoinCode({ tripId, newJoinCode, expectedVersion, actorName }) {
+    await this.db.withTransaction(async (tx) => {
+      await tx.query('UPDATE trips SET join_code = $1 WHERE id = $2', [newJoinCode, tripId]);
+      await this._bumpVersionAndLog(tx, {
+        tripId,
+        expectedVersion,
+        actorName,
+        action: 'trip.code_rotated',
+        detail: 'Generated a new invite join code (previous code invalidated)'
+      });
+    });
+  }
+
+  async updateTrip({ tripId, patch, expectedVersion, actorName }) {
+    await this.db.withTransaction(async (tx) => {
+      const sets = [];
+      const params = [];
+      let idx = 1;
+      for (const [key, col] of [
+        ['name', 'name'],
+        ['startDate', 'start_date'],
+        ['endDate', 'end_date'],
+        ['budgetMinor', 'budget_minor']
+      ]) {
+        if (patch[key] !== undefined) {
+          sets.push(`${col} = $${idx++}`);
+          params.push(patch[key]);
+        }
+      }
+      if (sets.length > 0) {
+        params.push(tripId);
+        await tx.query(`UPDATE trips SET ${sets.join(', ')} WHERE id = $${idx}`, params);
+      }
+      await this._bumpVersionAndLog(tx, {
+        tripId,
+        expectedVersion,
+        actorName,
+        action: 'trip.updated',
+        detail: patch.detail || 'Updated trip settings'
+      });
+    });
+  }
+
+  async addMember({ tripId, memberInput, tokenHash, userId = null, actorName }) {
     const now = new Date().toISOString();
     const memberId = `mem_${randomUUID().slice(0, 12)}`;
     await this.db.withTransaction(async (tx) => {
       await tx.query(
-        `INSERT INTO members (id, trip_id, name, role, status, joined_at, left_at, token_hash, upi_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9)`,
-        [memberId, tripId, memberInput.name, memberInput.role, MEMBER_STATUS.ACTIVE, memberInput.joinedAt, tokenHash, memberInput.upiId || '', now]
+        `INSERT INTO members (id, trip_id, user_id, name, role, status, joined_at, left_at, token_hash, upi_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10)`,
+        [memberId, tripId, userId, memberInput.name, memberInput.role, MEMBER_STATUS.ACTIVE, memberInput.joinedAt, tokenHash, memberInput.upiId || '', now]
       );
       await this._bumpVersionAndLog(tx, {
         tripId,
@@ -310,8 +335,10 @@ export class TripRepository {
           params.push(patch[key]);
         }
       }
-      params.push(memberId, tripId);
-      await tx.query(`UPDATE members SET ${sets.join(', ')} WHERE id = $${idx++} AND trip_id = $${idx}`, params);
+      if (sets.length > 0) {
+        params.push(memberId, tripId);
+        await tx.query(`UPDATE members SET ${sets.join(', ')} WHERE id = $${idx++} AND trip_id = $${idx}`, params);
+      }
       await this._bumpVersionAndLog(tx, {
         tripId,
         expectedVersion,
@@ -337,12 +364,12 @@ export class TripRepository {
       }
 
       for (let i = rows.length - 1; i >= insertPos; i--) {
-        await tx.query('UPDATE stops SET position = $1, updated_at = $2 WHERE id = $3', [i + 1, now, rows[i].id]);
+        await tx.query('UPDATE stops SET position = $1, updated_at = $2 WHERE id = $3 AND trip_id = $4', [i + 1, now, rows[i].id, tripId]);
       }
 
       let modeToNext = stopInput.travelModeToNext || '';
       if (insertPos === rows.length && rows.length > 0 && !rows[rows.length - 1].travel_mode_to_next) {
-        await tx.query('UPDATE stops SET travel_mode_to_next = $1, updated_at = $2 WHERE id = $3', ['car', now, rows[rows.length - 1].id]);
+        await tx.query('UPDATE stops SET travel_mode_to_next = $1, updated_at = $2 WHERE id = $3 AND trip_id = $4', ['car', now, rows[rows.length - 1].id, tripId]);
       } else if (insertPos < rows.length && !modeToNext) {
         modeToNext = 'car';
       }
@@ -356,6 +383,7 @@ export class TripRepository {
         ]
       );
 
+      await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
         expectedVersion,
@@ -391,6 +419,7 @@ export class TripRepository {
       params.push(now, stopId, tripId);
       await tx.query(`UPDATE stops SET ${fields.join(', ')} WHERE id = $${idx++} AND trip_id = $${idx}`, params);
 
+      await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
         expectedVersion,
@@ -416,6 +445,7 @@ export class TripRepository {
           [i, isLast ? 1 : 0, now, orderedStopIds[i], tripId]
         );
       }
+      await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
         expectedVersion,
@@ -434,10 +464,11 @@ export class TripRepository {
       for (let i = 0; i < rows.length; i++) {
         const isLast = i === rows.length - 1;
         await tx.query(
-          `UPDATE stops SET position = $1, travel_mode_to_next = CASE WHEN $2 = 1 THEN '' ELSE travel_mode_to_next END, updated_at = $3 WHERE id = $4`,
-          [i, isLast ? 1 : 0, now, rows[i].id]
+          `UPDATE stops SET position = $1, travel_mode_to_next = CASE WHEN $2 = 1 THEN '' ELSE travel_mode_to_next END, updated_at = $3 WHERE id = $4 AND trip_id = $5`,
+          [i, isLast ? 1 : 0, now, rows[i].id, tripId]
         );
       }
+      await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
         expectedVersion,
@@ -454,14 +485,15 @@ export class TripRepository {
 
     await this.db.withTransaction(async (tx) => {
       await tx.query(
-        `INSERT INTO expenses (id, trip_id, title, amount_minor, original_amount_minor, original_currency, exchange_rate, category, expense_date, paid_by, split_type, is_fixed_cost, admin_override, stop_id, notes, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)`,
+        `INSERT INTO expenses (id, trip_id, title, amount_minor, original_amount_minor, original_currency, exchange_rate, category, expense_date, paid_by, split_type, is_fixed_cost, admin_override, stop_id, venue_name, sections_json, notes, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)`,
         [
           expenseId, tripId, expenseInput.title, expenseInput.amountMinor,
           expenseInput.originalAmountMinor, expenseInput.originalCurrency, expenseInput.exchangeRate,
           expenseInput.category, expenseInput.expenseDate, expenseInput.paidBy, expenseInput.splitType,
           expenseInput.isFixedCost ? 1 : 0, expenseInput.adminOverride ? 1 : 0,
-          expenseInput.stopId, expenseInput.notes, createdBy, now
+          expenseInput.stopId, expenseInput.venueName || '', JSON.stringify(expenseInput.sections || []),
+          expenseInput.notes, createdBy, now
         ]
       );
 
@@ -485,6 +517,43 @@ export class TripRepository {
     return expenseId;
   }
 
+  async updateExpense({ tripId, expenseId, expenseInput, splits, actorName, expectedVersion }) {
+    const now = new Date().toISOString();
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE expenses
+         SET title = $1, amount_minor = $2, original_amount_minor = $3, original_currency = $4,
+             exchange_rate = $5, category = $6, expense_date = $7, paid_by = $8, split_type = $9,
+             is_fixed_cost = $10, admin_override = $11, stop_id = $12, venue_name = $13,
+             sections_json = $14, notes = $15, updated_at = $16
+         WHERE id = $17 AND trip_id = $18`,
+        [
+          expenseInput.title, expenseInput.amountMinor, expenseInput.originalAmountMinor,
+          expenseInput.originalCurrency, expenseInput.exchangeRate, expenseInput.category,
+          expenseInput.expenseDate, expenseInput.paidBy, expenseInput.splitType,
+          expenseInput.isFixedCost ? 1 : 0, expenseInput.adminOverride ? 1 : 0,
+          expenseInput.stopId, expenseInput.venueName || '', JSON.stringify(expenseInput.sections || []),
+          expenseInput.notes, now, expenseId, tripId
+        ]
+      );
+      await tx.query('DELETE FROM expense_splits WHERE expense_id = $1', [expenseId]);
+      for (const sp of splits) {
+        await tx.query(
+          `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override)
+           VALUES ($1, $2, $3, $4)`,
+          [expenseId, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0]
+        );
+      }
+      await this._bumpVersionAndLog(tx, {
+        tripId,
+        expectedVersion,
+        actorName,
+        action: 'expense.updated',
+        detail: `Updated "${expenseInput.title}"`
+      });
+    });
+  }
+
   async deleteExpense({ tripId, expenseId, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
       await tx.query('DELETE FROM expenses WHERE id = $1 AND trip_id = $2', [expenseId, tripId]);
@@ -498,70 +567,12 @@ export class TripRepository {
     });
   }
 
-  async addPlannerItem({ tripId, itemInput, createdBy, actorName, expectedVersion }) {
-    const now = new Date().toISOString();
-    const itemId = `item_${randomUUID().slice(0, 12)}`;
-    await this.db.withTransaction(async (tx) => {
-      await tx.query(
-        `INSERT INTO trip_items (id, trip_id, stop_id, kind, title, estimated_minor, status, notes, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)`,
-        [itemId, tripId, itemInput.stopId, itemInput.kind, itemInput.title, itemInput.estimatedMinor, itemInput.status, itemInput.notes, createdBy, now]
-      );
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        expectedVersion,
-        actorName,
-        action: 'planner.added',
-        detail: `Added ${itemInput.kind} item "${itemInput.title}"`
-      });
-    });
-    return itemId;
-  }
+  addPlannerItem(input) { return addPlannerItemRecord(this, input); }
+  updatePlannerItem(input) { return updatePlannerItemRecord(this, input); }
+  deletePlannerItem(input) { return deletePlannerItemRecord(this, input); }
 
-  async updatePlannerItem({ tripId, itemId, patch, expectedVersion, actorName }) {
-    const now = new Date().toISOString();
-    await this.db.withTransaction(async (tx) => {
-      const fields = [];
-      const params = [];
-      let idx = 1;
-      for (const [k, col] of [
-        ['status', 'status'],
-        ['title', 'title'],
-        ['notes', 'notes'],
-        ['estimatedMinor', 'estimated_minor'],
-        ['stopId', 'stop_id']
-      ]) {
-        if (patch[k] !== undefined) {
-          fields.push(`${col} = $${idx++}`);
-          params.push(patch[k]);
-        }
-      }
-      fields.push(`updated_at = $${idx++}`);
-      params.push(now, itemId, tripId);
-      await tx.query(`UPDATE trip_items SET ${fields.join(', ')} WHERE id = $${idx++} AND trip_id = $${idx}`, params);
-
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        expectedVersion,
-        actorName,
-        action: 'planner.updated',
-        detail: patch.detail || 'Updated planner item'
-      });
-    });
-  }
-
-  async deletePlannerItem({ tripId, itemId, expectedVersion, actorName }) {
-    await this.db.withTransaction(async (tx) => {
-      await tx.query('DELETE FROM trip_items WHERE id = $1 AND trip_id = $2', [itemId, tripId]);
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        expectedVersion,
-        actorName,
-        action: 'planner.deleted',
-        detail: 'Removed planner item'
-      });
-    });
-  }
+  addSettlementPayment(input) { return addSettlementPaymentRecord(this, input); }
+  deleteSettlementPayment(input) { return deleteSettlementPaymentRecord(this, input); }
 
   async setTripStatus({ tripId, status, expectedVersion, actorName }) {
     const now = new Date().toISOString();

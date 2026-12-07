@@ -11,9 +11,14 @@ import {
 import {
   convertToBaseMinor,
   formatCurrency,
+  formatJoinCode,
   normalizeDateInput,
+  normalizeJoinCode,
   toMinorUnits,
   validateExpenseInput,
+  validateRegisterUser,
+  validateSettlementPaymentInput,
+  validateUpdateTrip,
   validateUpiId
 } from '../src/shared/validation.js';
 
@@ -217,4 +222,121 @@ test('Restaurant tax/tip %, JPY-to-INR conversion, and weighted shares preserve 
     { memberId: 'b', shares: 1 }
   ]);
   assert.equal(oddShares.reduce((s, x) => s + x.shareMinor, 0), 1000);
+});
+
+test('Recorded settlement payments update net balances and remaining transfers without inflating trip spend', () => {
+  const members = [
+    { id: 'a', name: 'Aman', role: 'admin', status: 'active', joinedAt: '2026-12-01' },
+    { id: 'b', name: 'Riya', role: 'member', status: 'active', joinedAt: '2026-12-01' }
+  ];
+  const expenses = [
+    {
+      id: 'e1',
+      amountMinor: 10000,
+      category: 'food',
+      expenseDate: '2026-12-01',
+      paidBy: 'a',
+      splits: [
+        { memberId: 'a', shareMinor: 5000 },
+        { memberId: 'b', shareMinor: 5000 }
+      ]
+    }
+  ];
+  const payments = [
+    { id: 'p1', fromMemberId: 'b', toMemberId: 'a', amountMinor: 5000, method: 'upi', paidAt: '2026-12-02T10:00:00Z' }
+  ];
+
+  const analytics = computeTripAnalytics({ budgetMinor: 0 }, members, expenses, [], payments);
+  assert.equal(analytics.totalMinor, 10000);
+  assert.equal(analytics.totalSettledMinor, 5000);
+  assert.equal(analytics.transfers.length, 0);
+  assert.equal(analytics.memberBalances.find((m) => m.memberId === 'a').netMinor, 0);
+  assert.equal(analytics.memberBalances.find((m) => m.memberId === 'b').netMinor, 0);
+
+  const badPay = validateSettlementPaymentInput({ fromMemberId: 'a', toMemberId: 'a', amount: '100' }, 'INR');
+  assert.ok(badPay.error);
+  const badTripEdit = validateUpdateTrip({ name: 'Go', startDate: '2026-12-05', endDate: '2026-12-01', budget: '100' }, 'INR');
+  assert.ok(badTripEdit.error);
+
+  assert.equal(normalizeJoinCode('k9p4-m2x8'), 'K9P4M2X8');
+  assert.equal(formatJoinCode('K9P4M2X8'), 'K9P4-M2X8');
+  assert.ok(validateRegisterUser({ name: 'A', email: 'bad', password: '123' }).error);
+  assert.equal(validateRegisterUser({ name: 'Aarav', email: 'Aarav@Example.COM', password: 'Password123' }).value.email, 'aarav@example.com');
+});
+
+test('Multi-section bill splitting combines Automatic and Manual sections with tax/tip and late-joiner rules', () => {
+  const members = [
+    { id: 'aman', name: 'Aman', joinedAt: '2026-12-01', leftAt: null },
+    { id: 'riya', name: 'Riya', joinedAt: '2026-12-01', leftAt: null },
+    { id: 'neha', name: 'Neha', joinedAt: '2026-12-04', leftAt: null }
+  ];
+
+  // Hotel bill ₹3,000 subtotal + 10% tax = ₹3,300 (330000 paise)
+  // Section 1: Shared Room (₹2,000 Auto Equal among Aman & Riya -> 100000 each)
+  // Section 2: Room Service (₹1,000 Manual Exact -> Aman 200, Riya 800)
+  const exp = validateExpenseInput({
+    title: 'Jaipur Stay & Dining',
+    venueName: 'Taj Lake Haveli',
+    category: 'stay',
+    expenseDate: '2026-12-02',
+    amount: '3000',
+    taxPercent: 10,
+    paidBy: 'aman',
+    splitType: 'sections',
+    sections: [
+      { label: 'Shared Room', mode: 'auto_equal', amount: '2000', participantIds: ['aman', 'riya'] },
+      { label: 'Room Service', mode: 'manual_exact', amount: '1000', exactSplits: [{ memberId: 'aman', amount: '200' }, { memberId: 'riya', amount: '800' }] }
+    ]
+  }, 'INR');
+
+  assert.equal(exp.error, undefined);
+  assert.equal(exp.value.venueName, 'Taj Lake Haveli');
+  assert.equal(exp.value.amountMinor, 330000);
+
+  const resolved = resolveExpenseSplits({
+    amountMinor: exp.value.amountMinor,
+    splitType: exp.value.splitType,
+    expenseDate: exp.value.expenseDate,
+    adminOverride: false,
+    callerIsAdmin: true,
+    sections: exp.value.sections,
+    members,
+    baseCurrency: 'INR',
+    originalCurrency: 'INR'
+  });
+
+  // Aman: (1000 + 200) * 1.1 = ₹1,320 (132000); Riya: (1000 + 800) * 1.1 = ₹1,980 (198000)
+  assert.equal(resolved.splits.find((s) => s.memberId === 'aman').shareMinor, 132000);
+  assert.equal(resolved.splits.find((s) => s.memberId === 'riya').shareMinor, 198000);
+
+  // Including late joiner Neha in a Day 2 section is blocked without override
+  const blocked = resolveExpenseSplits({
+    amountMinor: 200000,
+    splitType: 'sections',
+    expenseDate: '2026-12-02',
+    adminOverride: false,
+    callerIsAdmin: true,
+    sections: [{ label: 'Room', mode: 'auto_equal', amountMinor: 200000, participantIds: ['aman', 'neha'], exactSplits: [], shareSplits: [] }],
+    members,
+    baseCurrency: 'INR',
+    originalCurrency: 'INR'
+  });
+  assert.match(blocked.error, /Neha/);
+
+  // Duplicate member names render disambiguated labels (#1 / #2) in eligibility error messages
+  const dupMembers = [
+    { id: 'm1', name: 'Priya', joinedAt: '2026-12-01', leftAt: null },
+    { id: 'm2', name: 'Priya', joinedAt: '2026-12-05', leftAt: null }
+  ];
+  const dupErr = resolveExpenseSplits({
+    amountMinor: 10000,
+    splitType: 'equal',
+    expenseDate: '2026-12-02',
+    adminOverride: false,
+    callerIsAdmin: true,
+    participantIds: ['m1', 'm2'],
+    members: dupMembers,
+    baseCurrency: 'INR'
+  });
+  assert.match(dupErr.error, /Priya \(#2\)/);
 });

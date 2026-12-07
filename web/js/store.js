@@ -1,53 +1,50 @@
 /**
- * Client-side state store and localStorage session/theme persistence.
+ * Client-side state store and localStorage auth/theme persistence.
  */
 
-const SESSION_KEY = 'tripsplit_sessions_v1';
+const AUTH_KEY = 'tripsplit_auth_v1';
+const LEGACY_SESSION_KEY = 'tripsplit_sessions_v1';
 const THEME_KEY = 'tripsplit_theme_v1';
 
 export const state = {
+  user: null,
+  pendingJoinCode: null,
+  allTrips: [],
+  lobbyFilter: 'all',
+  lobbyQuery: '',
   snapshot: null,
   activeCode: null,
   activeTab: 'route',
   selectedStopId: null,
+  plannerFilter: 'all',
   expenseFilterCategory: 'all',
   expenseFilterQuery: '',
   etag: null,
-  lastSyncedAt: null
+  lastSyncedAt: null,
+  pendingRemoteUpdate: false
 };
 
-function readSessionsMap() {
+export function getAuthToken() {
   try {
-    const raw = localStorage.getItem(SESSION_KEY);
-    return raw ? JSON.parse(raw) : {};
+    return localStorage.getItem(AUTH_KEY) || '';
   } catch {
-    return {};
+    return '';
   }
 }
 
-export function getSavedSession(joinCode) {
-  if (!joinCode) return null;
-  const map = readSessionsMap();
-  return map[joinCode.toUpperCase()] || null;
-}
-
-export function saveSession(joinCode, { memberId, token }) {
-  if (!joinCode || !token) return;
+export function saveAuthToken(token) {
+  if (!token) return;
   try {
-    const map = readSessionsMap();
-    map[joinCode.toUpperCase()] = { memberId, token };
-    localStorage.setItem(SESSION_KEY, JSON.stringify(map));
+    localStorage.setItem(AUTH_KEY, token);
   } catch {
     // Ignore storage quota errors in private browsing.
   }
 }
 
-export function clearSession(joinCode) {
-  if (!joinCode) return;
+export function clearAuthToken() {
   try {
-    const map = readSessionsMap();
-    delete map[joinCode.toUpperCase()];
-    localStorage.setItem(SESSION_KEY, JSON.stringify(map));
+    localStorage.removeItem(AUTH_KEY);
+    localStorage.removeItem(LEGACY_SESSION_KEY);
   } catch {
     // Ignore storage errors.
   }

@@ -2,9 +2,46 @@
  * Safe DOM & SVG element builders (zero innerHTML usage), strict numeric guards, and modal/toast helpers.
  */
 
-import { formatCurrency as sharedFormatCurrency } from '/shared/validation.js';
+import { formatCurrency as sharedFormatCurrency, getCurrencyInfo } from '/shared/validation.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const AVATAR_PALETTE = ['#0f766e', '#2563eb', '#b45309', '#7c3aed', '#db2777', '#059669', '#dc2626', '#4338ca'];
+
+export function avatarBadge(name, index = 0) {
+  const parts = String(name || '?').trim().split(/\s+/);
+  const initials = parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}` : parts[0].slice(0, 2);
+  const color = AVATAR_PALETTE[Math.abs(index) % AVATAR_PALETTE.length];
+  return el('span', {
+    className: 'avatar-dot',
+    style: `background:${color};`,
+    'aria-hidden': 'true',
+    textContent: initials.toUpperCase()
+  });
+}
+
+export function getAmountStep(currencyCode) {
+  return getCurrencyInfo(currencyCode).minorFactor === 1 ? '1' : '0.01';
+}
+
+export function toLocalDateInputValue(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function toLocalDateTimeInputValue(date = new Date()) {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${toLocalDateInputValue(date)}T${hh}:${mm}`;
+}
+
+export function padDateTimeLocal(isoStr) {
+  if (!isoStr) return '';
+  const str = String(isoStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return `${str}T09:00`;
+  return str.slice(0, 16);
+}
 
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);

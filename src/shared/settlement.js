@@ -3,8 +3,8 @@
  * live balances, analytics, and minimal-transaction debt simplification engine.
  */
 
-import { EXPENSE_CATEGORIES, EXPENSE_CATEGORY_LIST, SPLIT_TYPES } from './constants.js';
-import { toMinorUnits } from './validation.js';
+import { EXPENSE_CATEGORIES, EXPENSE_CATEGORY_LIST, SECTION_MODES, SPLIT_TYPES } from './constants.js';
+import { buildMemberDisplayMap, toMinorUnits } from './validation.js';
 
 function parseTemporal(value) {
   const str = String(value || '').trim();
@@ -94,11 +94,15 @@ export function computeWeightedSplits(totalMinor, shareEntries) {
   return floors.map(({ memberId, shareMinor }) => ({ memberId, shareMinor }));
 }
 
-function checkEligibility(members, expenseDate, adminOverride, callerIsAdmin) {
+function labelFor(displayMap, member) {
+  return displayMap?.get(member.id) || member.name;
+}
+
+function checkEligibility(members, expenseDate, adminOverride, callerIsAdmin, displayMap = null) {
   const outOfWindow = members.filter((m) => !isMemberEligibleForExpense(m, expenseDate));
   if (outOfWindow.length > 0) {
     if (!adminOverride) {
-      const names = outOfWindow.map((m) => m.name).join(', ');
+      const names = outOfWindow.map((m) => labelFor(displayMap, m)).join(', ');
       return {
         error: `${names} joined after or left before ${expenseDate.slice(0, 10)}. Enable Admin override to include them.`
       };
@@ -110,8 +114,105 @@ function checkEligibility(members, expenseDate, adminOverride, callerIsAdmin) {
   return { overrideSet: new Set(outOfWindow.map((m) => m.id)) };
 }
 
+function resolveExactEntries({ amountMinor, exactSplits, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin, currency }) {
+  if (!Array.isArray(exactSplits) || exactSplits.length === 0) {
+    return { error: 'Exact split requires per-person amounts.' };
+  }
+  const resolved = [];
+  const seen = new Set();
+  const overrideSet = new Set();
+  let sumMinor = 0;
+
+  for (const item of exactSplits) {
+    const member = memberMap.get(item?.memberId);
+    if (!member) return { error: 'Split includes an unknown member.' };
+    if (seen.has(member.id)) return { error: 'Duplicate member in exact split.' };
+    seen.add(member.id);
+
+    const shareMinor = Number.isInteger(item.shareMinor)
+      ? item.shareMinor
+      : toMinorUnits(item.amount, currency);
+
+    if (shareMinor === null || shareMinor < 0) {
+      return { error: `Invalid split amount for ${labelFor(displayMap, member)}.` };
+    }
+    if (shareMinor === 0) continue;
+
+    const check = checkEligibility([member], expenseDate, adminOverride, callerIsAdmin, displayMap);
+    if (check.error) return { error: check.error };
+    if (check.overrideSet.has(member.id)) overrideSet.add(member.id);
+
+    sumMinor += shareMinor;
+    resolved.push({
+      memberId: member.id,
+      shareMinor,
+      isOverride: check.overrideSet.has(member.id) ? 1 : 0
+    });
+  }
+
+  if (resolved.length === 0) return { error: 'At least one participant must have a non-zero share.' };
+  if (sumMinor !== amountMinor) return { error: 'Exact split shares do not sum to the total amount.' };
+  return { splits: resolved, overrideSet };
+}
+
+function resolveWeightedEntries({ amountMinor, shareSplits, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin }) {
+  if (!Array.isArray(shareSplits) || shareSplits.length === 0) {
+    return { error: 'Shares split requires share counts per selected participant.' };
+  }
+  const validEntries = [];
+  const seen = new Set();
+  for (const item of shareSplits) {
+    const member = memberMap.get(item?.memberId);
+    if (!member) return { error: 'Split includes an unknown member.' };
+    if (seen.has(member.id)) return { error: 'Duplicate member in shares split.' };
+    seen.add(member.id);
+    const shares = Number(item.shares);
+    if (!Number.isFinite(shares) || shares < 0 || shares > 100) {
+      return { error: `Invalid share weight for ${labelFor(displayMap, member)} (must be 0 to 100).` };
+    }
+    if (shares === 0) continue;
+    validEntries.push({ member, shares });
+  }
+  if (validEntries.length === 0) return { error: 'Select at least one participant with positive shares.' };
+  const check = checkEligibility(validEntries.map((e) => e.member), expenseDate, adminOverride, callerIsAdmin, displayMap);
+  if (check.error) return { error: check.error };
+
+  const weighted = computeWeightedSplits(
+    amountMinor,
+    validEntries.map((e) => ({ memberId: e.member.id, shares: e.shares }))
+  );
+  return {
+    splits: weighted.map((s) => ({
+      memberId: s.memberId,
+      shareMinor: s.shareMinor,
+      isOverride: check.overrideSet.has(s.memberId) ? 1 : 0
+    })),
+    overrideSet: check.overrideSet
+  };
+}
+
+function resolveEqualEntries({ amountMinor, participantIds, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin }) {
+  const uniqueIds = [...new Set(participantIds)].filter((id) => memberMap.has(id));
+  if (uniqueIds.length === 0) {
+    return { error: 'Select at least one participant to split this expense.' };
+  }
+  const targetMembers = uniqueIds.map((id) => memberMap.get(id));
+  const check = checkEligibility(targetMembers, expenseDate, adminOverride, callerIsAdmin, displayMap);
+  if (check.error) return { error: check.error };
+
+  const equalShares = computeEqualSplits(amountMinor, uniqueIds);
+  return {
+    splits: equalShares.map((s) => ({
+      memberId: s.memberId,
+      shareMinor: s.shareMinor,
+      isOverride: check.overrideSet.has(s.memberId) ? 1 : 0
+    })),
+    overrideSet: check.overrideSet
+  };
+}
+
 /**
- * Resolves and validates expense splits (equal, exact, or weighted shares) with late-joiner guards.
+ * Resolves and validates expense splits (equal, exact, shares, or multi-section) with late-joiner guards.
  */
 export function resolveExpenseSplits({
   amountMinor,
@@ -122,102 +223,90 @@ export function resolveExpenseSplits({
   participantIds,
   exactSplits,
   shareSplits,
+  sections,
   members,
-  baseCurrency
+  baseCurrency,
+  originalCurrency
 }) {
   const memberMap = new Map(members.map((m) => [m.id, m]));
+  const displayMap = buildMemberDisplayMap(members);
 
   if (splitType === SPLIT_TYPES.EXACT) {
-    if (!Array.isArray(exactSplits) || exactSplits.length === 0) {
-      return { error: 'Exact split requires per-person amounts.' };
-    }
-    const resolved = [];
-    const seen = new Set();
-    let sumMinor = 0;
-
-    for (const item of exactSplits) {
-      const member = memberMap.get(item?.memberId);
-      if (!member) return { error: 'Split includes an unknown member.' };
-      if (seen.has(member.id)) return { error: 'Duplicate member in exact split.' };
-      seen.add(member.id);
-
-      const shareMinor = Number.isInteger(item.shareMinor)
-        ? item.shareMinor
-        : toMinorUnits(item.amount, baseCurrency);
-
-      if (shareMinor === null || shareMinor < 0) {
-        return { error: `Invalid split amount for ${member.name}.` };
-      }
-      if (shareMinor === 0) continue;
-
-      const check = checkEligibility([member], expenseDate, adminOverride, callerIsAdmin);
-      if (check.error) return { error: check.error };
-
-      sumMinor += shareMinor;
-      resolved.push({
-        memberId: member.id,
-        shareMinor,
-        isOverride: check.overrideSet.has(member.id) ? 1 : 0
-      });
-    }
-
-    if (resolved.length === 0) return { error: 'At least one participant must have a non-zero share.' };
-    if (sumMinor !== amountMinor) return { error: 'Exact split shares do not sum to the total expense amount.' };
-    return { splits: resolved };
+    const res = resolveExactEntries({ amountMinor, exactSplits, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin, currency: baseCurrency });
+    return res.error ? { error: res.error } : { splits: res.splits };
   }
 
   if (splitType === SPLIT_TYPES.SHARES) {
-    if (!Array.isArray(shareSplits) || shareSplits.length === 0) {
-      return { error: 'Shares split requires share counts per selected participant.' };
-    }
-    const validEntries = [];
-    const seen = new Set();
-    for (const item of shareSplits) {
-      const member = memberMap.get(item?.memberId);
-      if (!member) return { error: 'Split includes an unknown member.' };
-      if (seen.has(member.id)) return { error: 'Duplicate member in shares split.' };
-      seen.add(member.id);
-      const shares = Number(item.shares);
-      if (!Number.isFinite(shares) || shares < 0 || shares > 100) {
-        return { error: `Invalid share weight for ${member.name} (must be 0 to 100).` };
-      }
-      if (shares === 0) continue;
-      validEntries.push({ member, shares });
-    }
-    if (validEntries.length === 0) return { error: 'Select at least one participant with positive shares.' };
-    const check = checkEligibility(validEntries.map((e) => e.member), expenseDate, adminOverride, callerIsAdmin);
-    if (check.error) return { error: check.error };
+    const res = resolveWeightedEntries({ amountMinor, shareSplits, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin });
+    return res.error ? { error: res.error } : { splits: res.splits };
+  }
 
-    const weighted = computeWeightedSplits(
-      amountMinor,
-      validEntries.map((e) => ({ memberId: e.member.id, shares: e.shares }))
-    );
+  if (splitType === SPLIT_TYPES.SECTIONS) {
+    if (!Array.isArray(sections) || sections.length === 0) {
+      return { error: 'Sectioned split requires at least one bill section.' };
+    }
+    const perMemberSubtotal = new Map();
+    const allOverrides = new Set();
+    const secCurrency = originalCurrency || baseCurrency;
+
+    for (const sec of sections) {
+      let secRes;
+      if (sec.mode === SECTION_MODES.MANUAL_EXACT) {
+        secRes = resolveExactEntries({
+          amountMinor: sec.amountMinor,
+          exactSplits: sec.exactSplits,
+          memberMap,
+          displayMap,
+          expenseDate,
+          adminOverride,
+          callerIsAdmin,
+          currency: secCurrency
+        });
+      } else if (sec.mode === SECTION_MODES.AUTO_SHARES) {
+        secRes = resolveWeightedEntries({
+          amountMinor: sec.amountMinor,
+          shareSplits: sec.shareSplits,
+          memberMap,
+          displayMap,
+          expenseDate,
+          adminOverride,
+          callerIsAdmin
+        });
+      } else {
+        secRes = resolveEqualEntries({
+          amountMinor: sec.amountMinor,
+          participantIds: sec.participantIds,
+          memberMap,
+          displayMap,
+          expenseDate,
+          adminOverride,
+          callerIsAdmin
+        });
+      }
+      if (secRes.error) return { error: `Section "${sec.label}": ${secRes.error}` };
+      for (const id of secRes.overrideSet) allOverrides.add(id);
+      for (const sp of secRes.splits) {
+        perMemberSubtotal.set(sp.memberId, (perMemberSubtotal.get(sp.memberId) || 0) + sp.shareMinor);
+      }
+    }
+
+    const entries = [...perMemberSubtotal.entries()]
+      .filter(([, minor]) => minor > 0)
+      .map(([memberId, minor]) => ({ memberId, shares: minor }));
+    if (entries.length === 0) return { error: 'At least one participant must have a positive share.' };
+
+    const scaled = computeWeightedSplits(amountMinor, entries);
     return {
-      splits: weighted.map((s) => ({
+      splits: scaled.map((s) => ({
         memberId: s.memberId,
         shareMinor: s.shareMinor,
-        isOverride: check.overrideSet.has(s.memberId) ? 1 : 0
+        isOverride: allOverrides.has(s.memberId) ? 1 : 0
       }))
     };
   }
 
-  // Equal split
-  const uniqueIds = [...new Set(participantIds)].filter((id) => memberMap.has(id));
-  if (uniqueIds.length === 0) {
-    return { error: 'Select at least one participant to split this expense.' };
-  }
-  const targetMembers = uniqueIds.map((id) => memberMap.get(id));
-  const check = checkEligibility(targetMembers, expenseDate, adminOverride, callerIsAdmin);
-  if (check.error) return { error: check.error };
-
-  const equalShares = computeEqualSplits(amountMinor, uniqueIds);
-  return {
-    splits: equalShares.map((s) => ({
-      memberId: s.memberId,
-      shareMinor: s.shareMinor,
-      isOverride: check.overrideSet.has(s.memberId) ? 1 : 0
-    }))
-  };
+  const res = resolveEqualEntries({ amountMinor, participantIds, memberMap, displayMap, expenseDate, adminOverride, callerIsAdmin });
+  return res.error ? { error: res.error } : { splits: res.splits };
 }
 
 /**
@@ -304,12 +393,14 @@ function computeRawPairwiseCount(expenses) {
   return pairLedger.size;
 }
 
-export function computeTripAnalytics(trip, members, expenses, stops = []) {
+export function computeTripAnalytics(trip, members, expenses, stops = [], settlementPayments = []) {
+  const displayMap = buildMemberDisplayMap(members);
   const memberStats = new Map();
   for (const m of members) {
     memberStats.set(m.id, {
       memberId: m.id,
       name: m.name,
+      displayName: displayMap.get(m.id) || m.name,
       role: m.role,
       status: m.status,
       joinedAt: m.joinedAt,
@@ -317,6 +408,8 @@ export function computeTripAnalytics(trip, members, expenses, stops = []) {
       upiId: m.upiId || '',
       paidMinor: 0,
       consumedMinor: 0,
+      settledPaidMinor: 0,
+      settledReceivedMinor: 0,
       netMinor: 0,
       paidCount: 0
     });
@@ -357,9 +450,20 @@ export function computeTripAnalytics(trip, members, expenses, stops = []) {
     stopTotals.set(stopKey, (stopTotals.get(stopKey) || 0) + exp.amountMinor);
   }
 
+  let totalSettledMinor = 0;
+  for (const pay of settlementPayments || []) {
+    const amount = Number(pay.amountMinor || 0);
+    if (amount <= 0) continue;
+    totalSettledMinor += amount;
+    const fromStat = memberStats.get(pay.fromMemberId);
+    const toStat = memberStats.get(pay.toMemberId);
+    if (fromStat) fromStat.settledPaidMinor += amount;
+    if (toStat) toStat.settledReceivedMinor += amount;
+  }
+
   const memberBalances = [...memberStats.values()].map((m) => ({
     ...m,
-    netMinor: m.paidMinor - m.consumedMinor
+    netMinor: m.paidMinor - m.consumedMinor + m.settledPaidMinor - m.settledReceivedMinor
   }));
 
   const transfers = simplifyDebts(memberBalances);
@@ -393,11 +497,13 @@ export function computeTripAnalytics(trip, members, expenses, stops = []) {
     });
   }
 
-  const activeMembersCount = Math.max(1, members.length);
-  const perPersonAverageMinor = Math.round(totalMinor / activeMembersCount);
+  const memberCountSafe = Math.max(1, members.length);
+  const perPersonAverageMinor = Math.round(totalMinor / memberCountSafe);
 
   return {
     totalMinor,
+    totalSettledMinor,
+    settledCount: (settlementPayments || []).length,
     expenseCount: expenses.length,
     memberCount: members.length,
     perPersonAverageMinor,

@@ -87,3 +87,28 @@ test('Repository persists data across DB reopen, inserts stops mid-route, and en
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Repository migrate() upgrades legacy SQLite schemas missing invite_enabled and user_id columns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tripsplit-legacy-'));
+  const dbPath = join(dir, 'legacy.db');
+
+  try {
+    const adapter1 = createDatabaseAdapter({ sqlitePath: dbPath });
+    await adapter1.query(`CREATE TABLE trips (id TEXT PRIMARY KEY, join_code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, origin TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, base_currency TEXT NOT NULL DEFAULT 'INR', budget_minor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', is_demo INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT)`);
+    await adapter1.query(`CREATE TABLE members (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', joined_at TEXT NOT NULL, left_at TEXT, upi_id TEXT DEFAULT '', created_at TEXT NOT NULL)`);
+
+    const repo = new TripRepository(adapter1);
+    await repo.migrate();
+    const created = await repo.createTrip({
+      tripInput: { name: 'Upgraded Trip', origin: 'A', destination: 'B', adminName: 'Host', startDate: '2026-12-10', endDate: '2026-12-12', baseCurrency: 'INR', budgetMinor: 0, initialMode: 'car' },
+      joinCode: 'UPGR1234',
+      adminTokenHash: stableTokenDigest('tok-host')
+    });
+    assert.ok(created.tripId);
+    const snap = await repo.getTripSnapshotByCode('UPGR1234');
+    assert.equal(snap.trip.inviteEnabled, true);
+    await adapter1.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

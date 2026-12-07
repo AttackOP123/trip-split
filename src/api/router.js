@@ -1,53 +1,60 @@
 /**
  * Platform-agnostic Web Request/Response API router for TripSplit.
- * Shared identically by the standalone Node HTTP server and Netlify Functions.
+ * Enforces strict authentication, trip membership authorization (IDOR defense),
+ * rate limiting, and optimistic concurrency across Node HTTP and Netlify Functions.
  */
 
+import { LIMITS, MEMBER_ROLES, TRIP_STATUS } from '../shared/constants.js';
 import {
-  DEMO_JOIN_CODE,
-  LIMITS,
-  MEMBER_ROLES,
-  MEMBER_STATUS,
-  TRIP_STATUS
-} from '../shared/constants.js';
-import {
-  cleanText,
-  normalizeDateInput,
+  buildMemberDisplayMap,
+  fromMinorUnits,
   normalizeJoinCode,
   validateCreateTrip,
-  validateExpenseInput,
   validateJoinMember,
-  validatePlannerItemInput,
-  validateStopInput,
-  validateUpiId
+  validateLoginUser,
+  validateRegisterUser,
+  validateUpdateProfile,
+  validateUpdateTrip
 } from '../shared/validation.js';
-import { computeTripAnalytics, resolveExpenseSplits } from '../shared/settlement.js';
+import { computeTripAnalytics } from '../shared/settlement.js';
 import {
+  extractAuthBearerToken,
   generateJoinCode,
   generateMemberToken,
+  hashPassword,
   isTripAdmin,
   resolveCallerMember,
-  stableTokenDigest
+  stableTokenDigest,
+  verifyPassword
 } from './auth.js';
+import { buildCsvExport } from './export.js';
+import { checkRateLimit, getClientKey } from './rate-limit.js';
 import { buildRouteInsights } from './suggestions.js';
+import {
+  handleExpenseRoute,
+  handleMemberPatch,
+  handlePlannerRoute,
+  handleSettlementRoute,
+  handleStopRoute
+} from './trip-routes.js';
 import { ConflictError } from '../db/repository.js';
-import { ensureDemoTripsSeeded, getDemoTokenForKey, seedDemoByCode } from '../db/seed-demo.js';
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'X-Frame-Options': 'DENY'
+  'X-Frame-Options': 'DENY',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
 };
+
+// Equalizes scrypt verification latency when checking unknown email addresses on login
+const DUMMY_PASSWORD_HASH = `00112233445566778899aabbccddeeff:${'0'.repeat(128)}`;
 
 const readyRepos = new WeakMap();
 
 async function ensureRepoReady(repo) {
   let promise = readyRepos.get(repo);
   if (!promise) {
-    promise = (async () => {
-      await repo.migrate();
-      await ensureDemoTripsSeeded(repo);
-    })().catch((err) => {
+    promise = repo.migrate().catch((err) => {
       readyRepos.delete(repo);
       throw err;
     });
@@ -80,11 +87,13 @@ async function readJsonBody(req) {
   }
 }
 
-function sanitizeMember(m) {
+function sanitizeMember(m, displayMap) {
   return {
     id: m.id,
     tripId: m.tripId,
+    userId: m.userId || null,
     name: m.name,
+    displayName: displayMap.get(m.id) || m.name,
     role: m.role,
     status: m.status,
     joinedAt: m.joinedAt,
@@ -94,81 +103,61 @@ function sanitizeMember(m) {
   };
 }
 
+function buildTripEtag(trip, caller, allowAi = false) {
+  return `W/"${trip.joinCode}-v${trip.version}-${caller.id}${allowAi ? '-ai' : ''}"`;
+}
+
+async function resolveAuthUser(req, repo) {
+  const bearer = extractAuthBearerToken(req);
+  if (!bearer) return null;
+  return repo.findUserBySessionTokenHash(stableTokenDigest(bearer));
+}
+
+async function generateUniqueJoinCode(repo) {
+  let code = generateJoinCode();
+  while (await repo.findTripIdByCode(code)) {
+    code = generateJoinCode();
+  }
+  return code;
+}
+
 async function serializeSnapshot(snapshot, caller, allowAi = false) {
+  const payments = snapshot.settlementPayments || [];
+  const displayMap = buildMemberDisplayMap(snapshot.members);
   const analytics = computeTripAnalytics(
     snapshot.trip,
     snapshot.members,
     snapshot.expenses,
-    snapshot.stops
+    snapshot.stops,
+    payments
   );
   const routeInsights = await buildRouteInsights(snapshot.stops, allowAi);
   return {
     trip: snapshot.trip,
-    members: snapshot.members.map(sanitizeMember),
+    members: snapshot.members.map((m) => sanitizeMember(m, displayMap)),
     stops: snapshot.stops,
     expenses: snapshot.expenses,
     plannerItems: snapshot.plannerItems || [],
+    settlementPayments: payments,
     logs: snapshot.logs,
     analytics,
     routeInsights,
-    viewer: caller
-      ? { id: caller.id, name: caller.name, role: caller.role, status: caller.status }
-      : null
+    viewer: {
+      id: caller.id,
+      userId: caller.userId || null,
+      name: caller.name,
+      displayName: displayMap.get(caller.id) || caller.name,
+      role: caller.role,
+      status: caller.status
+    }
   };
 }
 
-function csvCell(val) {
-  const raw = String(val ?? '');
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replace(/"/g, '""')}"`;
-}
-
-function buildCsvExport(snapshot, analytics) {
-  const memberById = new Map(snapshot.members.map((m) => [m.id, m.name]));
-  const lines = [
-    ['Section', 'Date', 'Title / Member', 'Category / Role', 'Amount', 'Currency', 'Paid By / Net', 'Details']
-      .map(csvCell)
-      .join(',')
-  ];
-
-  for (const exp of snapshot.expenses) {
-    const splitSummary = exp.splits
-      .map((s) => `${memberById.get(s.memberId) || s.memberId}:${(s.shareMinor / 100).toFixed(2)}`)
-      .join('; ');
-    lines.push(
-      [
-        'Expense',
-        exp.expenseDate,
-        exp.title,
-        exp.category,
-        (exp.amountMinor / 100).toFixed(2),
-        snapshot.trip.baseCurrency,
-        memberById.get(exp.paidBy) || exp.paidBy,
-        splitSummary
-      ]
-        .map(csvCell)
-        .join(',')
-    );
-  }
-
-  for (const t of analytics.transfers) {
-    lines.push(
-      [
-        'Settlement',
-        snapshot.trip.endDate,
-        `${memberById.get(t.fromMemberId)} -> ${memberById.get(t.toMemberId)}`,
-        'transfer',
-        (t.amountMinor / 100).toFixed(2),
-        snapshot.trip.baseCurrency,
-        memberById.get(t.fromMemberId),
-        `Pay ${memberById.get(t.toMemberId)}`
-      ]
-        .map(csvCell)
-        .join(',')
-    );
-  }
-
-  return lines.join('\r\n');
+async function respondWithUpdatedSnapshot(repo, joinCode, caller, status = 200) {
+  const fresh = await repo.getTripSnapshotByCode(joinCode);
+  return json(await serializeSnapshot(fresh, caller, false), status, {
+    ETag: buildTripEtag(fresh.trip, caller, false)
+  });
 }
 
 /**
@@ -192,67 +181,214 @@ export async function handleApiRequest(req, repo) {
   }
 
   if (path === '/api/health' && method === 'GET') {
-    return json({ ok: true, db: repo.db.kind, demoCode: DEMO_JOIN_CODE });
+    return json({ ok: true, db: repo.db.kind });
+  }
+
+  const clientKey = getClientKey(req);
+
+  if (path === '/api/auth/register' && method === 'POST') {
+    const rl = checkRateLimit(`auth-reg:${clientKey}`, { max: 20 });
+    if (!rl.allowed) return json({ error: 'Too many attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+
+    const body = await readJsonBody(req);
+    if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+    const { error, value } = validateRegisterUser(body);
+    if (error) return json({ error }, 400);
+
+    const existing = await repo.findUserByEmail(value.email);
+    if (existing) return json({ error: 'An account with this email already exists.' }, 409);
+
+    const user = await repo.createUser({
+      name: value.name,
+      email: value.email,
+      passwordHash: hashPassword(value.password),
+      upiId: value.upiId
+    });
+    const authToken = generateMemberToken();
+    await repo.createAuthSession({ tokenHash: stableTokenDigest(authToken), userId: user.id });
+    return json({ user, authToken }, 201);
+  }
+
+  if (path === '/api/auth/login' && method === 'POST') {
+    const rl = checkRateLimit(`auth-login:${clientKey}`, { max: 25 });
+    if (!rl.allowed) return json({ error: 'Too many login attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+
+    const body = await readJsonBody(req);
+    if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+    const { error, value } = validateLoginUser(body);
+    if (error) return json({ error }, 400);
+
+    const found = await repo.findUserByEmail(value.email);
+    const passwordOk = verifyPassword(value.password, found ? found.passwordHash : DUMMY_PASSWORD_HASH);
+    if (!found || !passwordOk) {
+      return json({ error: 'Invalid email or password.' }, 401);
+    }
+    const authToken = generateMemberToken();
+    await repo.createAuthSession({ tokenHash: stableTokenDigest(authToken), userId: found.id });
+    const user = { id: found.id, name: found.name, email: found.email, upiId: found.upiId, createdAt: found.createdAt };
+    return json({ user, authToken });
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    const bearer = extractAuthBearerToken(req);
+    if (bearer) await repo.deleteAuthSession(stableTokenDigest(bearer));
+    return json({ ok: true });
+  }
+
+  const authUser = await resolveAuthUser(req, repo);
+
+  if (path === '/api/auth/me') {
+    if (!authUser) return json({ error: 'Not signed in.' }, 401);
+    if (method === 'GET') return json({ user: authUser });
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+      const { error, value } = validateUpdateProfile(body);
+      if (error) return json({ error }, 400);
+      const updated = await repo.updateUserProfile(authUser.id, value);
+      return json({ user: updated });
+    }
+  }
+
+  // All trip routes require an authenticated account session (blocks logged-out data access & IDOR)
+  if (path === '/api/trips' || path.startsWith('/api/trips/')) {
+    if (!authUser) {
+      return json({ error: 'Sign in or create an account to view or manage trips.', requiresAuth: true }, 401);
+    }
   }
 
   if (path === '/api/trips' && method === 'GET') {
-    const trips = await repo.listRecentPublicTrips();
+    const trips = await repo.listTripsForUser(authUser.id);
     return json({ trips });
   }
 
   if (path === '/api/trips' && method === 'POST') {
     const body = await readJsonBody(req);
     if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
-    const { error, value } = validateCreateTrip(body);
+    const mergedBody = !body.adminName ? { ...body, adminName: authUser.name } : body;
+    const { error, value } = validateCreateTrip(mergedBody);
     if (error) return json({ error }, 400);
 
-    let joinCode = generateJoinCode();
-    while (await repo.findTripIdByCode(joinCode)) {
-      joinCode = generateJoinCode();
-    }
-
+    const joinCode = await generateUniqueJoinCode(repo);
     const rawToken = generateMemberToken();
     const { adminId } = await repo.createTrip({
       tripInput: value,
       joinCode,
-      adminTokenHash: stableTokenDigest(rawToken)
+      adminTokenHash: stableTokenDigest(rawToken),
+      userId: authUser.id,
+      adminUpiId: authUser.upiId || ''
     });
 
     const snapshot = await repo.getTripSnapshotByCode(joinCode);
     const admin = snapshot.members.find((m) => m.id === adminId);
     const payload = await serializeSnapshot(snapshot, admin, false);
-    return json({ ...payload, token: rawToken, memberId: adminId }, 201);
+    return json({ ...payload, memberId: adminId }, 201, { ETag: buildTripEtag(snapshot.trip, admin) });
   }
 
   const tripMatch = path.match(/^\/api\/trips\/([^/]+)(\/.*)?$/);
   if (!tripMatch) return json({ error: 'API route not found.' }, 404);
 
-  const joinCode = normalizeJoinCode(decodeURIComponent(tripMatch[1]));
+  let rawCode;
+  try {
+    rawCode = decodeURIComponent(tripMatch[1]);
+  } catch {
+    return json({ error: 'Invalid trip code encoding.' }, 400);
+  }
+  const joinCode = normalizeJoinCode(rawCode);
   if (!joinCode) return json({ error: 'Invalid trip code format.' }, 400);
 
   const subPath = tripMatch[2] || '';
+
+  if (subPath === '/join' && method === 'POST') {
+    const rl = checkRateLimit(`join:${clientKey}:${authUser.id}`, { max: 25 });
+    if (!rl.allowed) return json({ error: 'Too many join attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+
+    const snapshot = await repo.getTripSnapshotByCode(joinCode);
+    if (!snapshot) return json({ error: `Trip "${joinCode}" not found.` }, 404);
+    if (snapshot.trip.status === TRIP_STATUS.CLOSED) {
+      return json({ error: 'This trip is closed and no longer accepting new members.' }, 400);
+    }
+    if (!snapshot.trip.inviteEnabled) {
+      return json({ error: 'Invites are currently paused by the Trip Admin.' }, 403);
+    }
+    if (snapshot.members.length >= LIMITS.MAX_MEMBERS) {
+      return json({ error: `Member limit (${LIMITS.MAX_MEMBERS}) reached.` }, 400);
+    }
+    if (snapshot.members.some((m) => m.userId === authUser.id)) {
+      return json({ error: 'Your account is already a member of this trip.' }, 409);
+    }
+
+    const body = await readJsonBody(req);
+    if (!body || body.__tooLarge) return json({ error: 'Invalid request body.' }, 400);
+    const mergedJoin = {
+      ...body,
+      name: body.name || authUser.name,
+      upiId: body.upiId !== undefined ? body.upiId : authUser.upiId,
+      role: MEMBER_ROLES.MEMBER
+    };
+    const { error, value } = validateJoinMember(mergedJoin);
+    if (error) return json({ error }, 400);
+
+    const rawToken = generateMemberToken();
+    const memberId = await repo.addMember({
+      tripId: snapshot.trip.id,
+      memberInput: value,
+      tokenHash: stableTokenDigest(rawToken),
+      userId: authUser.id,
+      actorName: value.name
+    });
+
+    const fresh = await repo.getTripSnapshotByCode(joinCode);
+    const joinedMember = fresh.members.find((m) => m.id === memberId);
+    const payload = await serializeSnapshot(fresh, joinedMember, false);
+    return json({ ...payload, memberId }, 201, { ETag: buildTripEtag(fresh.trip, joinedMember) });
+  }
+
+  // Fast ETag + membership pre-check on conditional GET
+  if (subPath === '' && method === 'GET' && req.headers.get('if-none-match')) {
+    const allowAi = url.searchParams.get('insights') === 'ai';
+    const headerData = await repo.getTripHeaderAndMembers(joinCode);
+    if (!headerData) return json({ error: `Trip "${joinCode}" not found.` }, 404);
+    const fastCaller = resolveCallerMember(req, headerData.members, authUser);
+    if (!fastCaller) {
+      return json({ error: 'You are not a member of this trip. Join using the trip code to view it.', requiresJoin: true }, 403);
+    }
+    const fastEtag = buildTripEtag(headerData.trip, fastCaller, allowAi);
+    if (req.headers.get('if-none-match') === fastEtag) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: fastEtag, 'Cache-Control': 'no-cache', ...SECURITY_HEADERS }
+      });
+    }
+  }
+
   const snapshot = await repo.getTripSnapshotByCode(joinCode);
   if (!snapshot) return json({ error: `Trip "${joinCode}" not found.` }, 404);
 
-  const caller = resolveCallerMember(req, snapshot.members);
+  const caller = resolveCallerMember(req, snapshot.members, authUser);
+  if (!caller) {
+    return json(
+      { error: 'You are not a member of this trip. Join with the invite code to access it.', requiresJoin: true },
+      403
+    );
+  }
 
   if (subPath === '' && method === 'GET') {
-    const viewerKey = caller ? caller.id : 'anon';
-    const etag = `W/"${snapshot.trip.joinCode}-v${snapshot.trip.version}-${viewerKey}"`;
-    if (req.headers.get('if-none-match') === etag) {
-      return new Response(null, {
-        status: 304,
-        headers: { ETag: etag, 'Cache-Control': 'no-cache', ...SECURITY_HEADERS }
-      });
-    }
     const allowAi = url.searchParams.get('insights') === 'ai';
+    const etag = buildTripEtag(snapshot.trip, caller, allowAi);
     const payload = await serializeSnapshot(snapshot, caller, allowAi);
     return json(payload, 200, { ETag: etag, 'Cache-Control': 'no-cache' });
   }
 
   if (subPath === '/export' && method === 'GET') {
     const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json';
-    const analytics = computeTripAnalytics(snapshot.trip, snapshot.members, snapshot.expenses, snapshot.stops);
+    const analytics = computeTripAnalytics(
+      snapshot.trip,
+      snapshot.members,
+      snapshot.expenses,
+      snapshot.stops,
+      snapshot.settlementPayments || []
+    );
     if (format === 'csv') {
       return new Response(buildCsvExport(snapshot, analytics), {
         status: 200,
@@ -276,320 +412,77 @@ export async function handleApiRequest(req, repo) {
     });
   }
 
-  if (subPath === '/demo-session' && method === 'POST') {
-    if (!snapshot.trip.isDemo) {
-      return json({ error: 'Quick member switching is only enabled on demo trips.' }, 403);
-    }
-    const body = await readJsonBody(req);
-    const memberId = cleanText(body?.memberId, 64);
-    const target = snapshot.members.find((m) => m.id === memberId);
-    if (!target) return json({ error: 'Demo member not found.' }, 404);
-    const token = getDemoTokenForKey(joinCode, target.name);
-    const refreshed = await serializeSnapshot(snapshot, target, false);
-    return json({ ...refreshed, memberId: target.id, token });
-  }
-
-  if (subPath === '/demo-reset' && method === 'POST') {
-    if (!snapshot.trip.isDemo) {
-      return json({ error: 'Reset is only available for demo trips.' }, 403);
-    }
-    await seedDemoByCode(repo, joinCode, true);
-    const fresh = await repo.getTripSnapshotByCode(joinCode);
-    const admin = fresh.members[0];
-    const payload = await serializeSnapshot(fresh, admin, false);
-    return json({ ...payload, memberId: admin.id, token: getDemoTokenForKey(joinCode, admin.name) });
-  }
-
-  if (subPath === '/join' && method === 'POST') {
-    if (snapshot.trip.status === TRIP_STATUS.CLOSED) {
-      return json({ error: 'This trip is closed and no longer accepting new members.' }, 400);
-    }
-    if (snapshot.members.length >= LIMITS.MAX_MEMBERS) {
-      return json({ error: `Member limit (${LIMITS.MAX_MEMBERS}) reached.` }, 400);
-    }
-    const body = await readJsonBody(req);
-    if (!body || body.__tooLarge) return json({ error: 'Invalid request body.' }, 400);
-    const { error, value } = validateJoinMember({ ...body, role: MEMBER_ROLES.MEMBER });
-    if (error) return json({ error }, 400);
-
-    const duplicate = snapshot.members.find((m) => m.name.toLowerCase() === value.name.toLowerCase());
-    if (duplicate) {
-      return json({ error: `A member named "${duplicate.name}" is already in this trip.` }, 409);
-    }
-
-    const rawToken = generateMemberToken();
-    const memberId = await repo.addMember({
-      tripId: snapshot.trip.id,
-      memberInput: value,
-      tokenHash: stableTokenDigest(rawToken),
-      actorName: value.name
-    });
-
-    const fresh = await repo.getTripSnapshotByCode(joinCode);
-    const joinedMember = fresh.members.find((m) => m.id === memberId);
-    const payload = await serializeSnapshot(fresh, joinedMember, false);
-    return json({ ...payload, memberId, token: rawToken }, 201);
-  }
-
-  if (!caller) {
-    return json({ error: 'Join this trip or select an active member session to edit.' }, 401);
-  }
-
   const body = await readJsonBody(req);
   if (body === null || body?.__tooLarge) {
     return json({ error: 'Invalid or oversized JSON payload.' }, 400);
   }
-
   const expectedVersion = body?.expectedVersion;
 
   try {
     if (subPath === '/close' && method === 'POST') {
       if (!isTripAdmin(caller)) return json({ error: 'Only a Trip Admin can close the trip.' }, 403);
       await repo.setTripStatus({ tripId: snapshot.trip.id, status: TRIP_STATUS.CLOSED, expectedVersion, actorName: caller.name });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
+      return respondWithUpdatedSnapshot(repo, joinCode, caller);
     }
 
     if (subPath === '/reopen' && method === 'POST') {
       if (!isTripAdmin(caller)) return json({ error: 'Only a Trip Admin can reopen the trip.' }, 403);
       await repo.setTripStatus({ tripId: snapshot.trip.id, status: TRIP_STATUS.ACTIVE, expectedVersion, actorName: caller.name });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
+      return respondWithUpdatedSnapshot(repo, joinCode, caller);
+    }
+
+    const settlementRes = await handleSettlementRoute({ repo, snapshot, subPath, method, body, caller, expectedVersion, json });
+    if (settlementRes) {
+      return settlementRes.response || respondWithUpdatedSnapshot(repo, joinCode, caller, settlementRes.status);
     }
 
     if (snapshot.trip.status === TRIP_STATUS.CLOSED) {
       return json({ error: 'Trip is closed. Reopen it as Admin to make edits.' }, 400);
     }
 
+    if (subPath === '/invite-toggle' && method === 'POST') {
+      if (!isTripAdmin(caller)) return json({ error: 'Only a Trip Admin can pause or resume invites.' }, 403);
+      const inviteEnabled = typeof body.inviteEnabled === 'boolean' ? body.inviteEnabled : !snapshot.trip.inviteEnabled;
+      await repo.setInviteEnabled({ tripId: snapshot.trip.id, inviteEnabled, expectedVersion, actorName: caller.name });
+      return respondWithUpdatedSnapshot(repo, joinCode, caller);
+    }
+
+    if (subPath === '/regenerate-code' && method === 'POST') {
+      if (!isTripAdmin(caller)) return json({ error: 'Only a Trip Admin can regenerate the join code.' }, 403);
+      const newJoinCode = await generateUniqueJoinCode(repo);
+      await repo.regenerateJoinCode({ tripId: snapshot.trip.id, newJoinCode, expectedVersion, actorName: caller.name });
+      return respondWithUpdatedSnapshot(repo, newJoinCode, caller);
+    }
+
+    if (subPath === '' && method === 'PATCH') {
+      if (!isTripAdmin(caller)) return json({ error: 'Only a Trip Admin can update trip settings.' }, 403);
+      const merged = {
+        name: body.name ?? snapshot.trip.name,
+        startDate: body.startDate ?? snapshot.trip.startDate,
+        endDate: body.endDate ?? snapshot.trip.endDate,
+        budget: body.budget !== undefined ? body.budget : fromMinorUnits(snapshot.trip.budgetMinor, snapshot.trip.baseCurrency)
+      };
+      const { error, value } = validateUpdateTrip(merged, snapshot.trip.baseCurrency);
+      if (error) return json({ error }, 400);
+      await repo.updateTrip({
+        tripId: snapshot.trip.id,
+        patch: { ...value, detail: `Updated trip settings (${value.name})` },
+        expectedVersion,
+        actorName: caller.name
+      });
+      return respondWithUpdatedSnapshot(repo, joinCode, caller);
+    }
+
     const memberMatch = subPath.match(/^\/members\/([A-Za-z0-9_-]+)$/);
     if (memberMatch && method === 'PATCH') {
-      const target = snapshot.members.find((m) => m.id === memberMatch[1]);
-      if (!target) return json({ error: 'Member not found.' }, 404);
-
-      const isSelf = caller.id === target.id;
-      const admin = isTripAdmin(caller);
-      if (!admin && !isSelf) return json({ error: 'Only a Trip Admin can manage other members.' }, 403);
-
-      const patch = {};
-      const detailParts = [];
-      let nextJoined = target.joinedAt;
-
-      if (body.joinedAt !== undefined) {
-        if (!admin) return json({ error: 'Only a Trip Admin can edit join dates.' }, 403);
-        const joinedAt = normalizeDateInput(body.joinedAt);
-        if (!joinedAt) return json({ error: 'Invalid join date/time.' }, 400);
-        nextJoined = joinedAt;
-        patch.joinedAt = joinedAt;
-        detailParts.push(`${target.name} join date -> ${joinedAt.slice(0, 10)}`);
-      }
-
-      if (body.role !== undefined) {
-        if (!admin) return json({ error: 'Only a Trip Admin can change member roles.' }, 403);
-        if (body.role !== MEMBER_ROLES.ADMIN && body.role !== MEMBER_ROLES.MEMBER) {
-          return json({ error: 'Invalid role.' }, 400);
-        }
-        const activeAdmins = snapshot.members.filter((m) => m.role === MEMBER_ROLES.ADMIN && m.status === MEMBER_STATUS.ACTIVE);
-        if (target.role === MEMBER_ROLES.ADMIN && body.role === MEMBER_ROLES.MEMBER && activeAdmins.length <= 1) {
-          return json({ error: 'At least one active Trip Admin is required.' }, 400);
-        }
-        patch.role = body.role;
-        detailParts.push(`role -> ${body.role}`);
-      }
-
-      if (body.status !== undefined) {
-        if (!admin && !(isSelf && body.status === MEMBER_STATUS.LEFT)) {
-          return json({ error: 'Only a Trip Admin can reactivate members.' }, 403);
-        }
-        if (body.status === MEMBER_STATUS.LEFT) {
-          const leftAt = body.leftAt ? normalizeDateInput(body.leftAt) : new Date().toISOString();
-          if (!leftAt) return json({ error: 'Invalid exit date/time.' }, 400);
-          if (leftAt.slice(0, 10) < nextJoined.slice(0, 10)) {
-            return json({ error: 'Exit date cannot be earlier than join date.' }, 400);
-          }
-          patch.status = MEMBER_STATUS.LEFT;
-          patch.leftAt = leftAt;
-          detailParts.push(`${target.name} marked left (${leftAt.slice(0, 10)})`);
-        } else if (body.status === MEMBER_STATUS.ACTIVE) {
-          patch.status = MEMBER_STATUS.ACTIVE;
-          patch.leftAt = null;
-          detailParts.push(`${target.name} reactivated`);
-        } else {
-          return json({ error: 'Invalid member status.' }, 400);
-        }
-      }
-
-      if (body.upiId !== undefined) {
-        const upi = validateUpiId(body.upiId);
-        if (upi === null) return json({ error: 'Invalid UPI ID format (expected name@bank).' }, 400);
-        patch.upiId = upi;
-        detailParts.push(`updated UPI ID for ${target.name}`);
-      }
-
-      if (Object.keys(patch).length === 0) return json({ error: 'No valid member fields provided.' }, 400);
-      patch.detail = detailParts.join(', ');
-      await repo.updateMember({ tripId: snapshot.trip.id, memberId: target.id, patch, expectedVersion, actorName: caller.name });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
+      const errRes = await handleMemberPatch({ repo, snapshot, memberId: memberMatch[1], body, caller, expectedVersion, json });
+      return errRes || respondWithUpdatedSnapshot(repo, joinCode, caller);
     }
 
-    if (subPath === '/stops' && method === 'POST') {
-      if (snapshot.stops.length >= LIMITS.MAX_STOPS) return json({ error: `Stop limit (${LIMITS.MAX_STOPS}) reached.` }, 400);
-      const { error, value } = validateStopInput(body);
-      if (error) return json({ error }, 400);
-      await repo.insertStop({ tripId: snapshot.trip.id, stopInput: value, createdBy: caller.id, actorName: caller.name, expectedVersion });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false), 201);
-    }
-
-    if (subPath === '/stops/reorder' && method === 'POST') {
-      const orderedIds = Array.isArray(body?.orderedStopIds) ? body.orderedStopIds : null;
-      if (!orderedIds || orderedIds.length !== snapshot.stops.length) {
-        return json({ error: 'orderedStopIds must include all stops.' }, 400);
-      }
-      await repo.reorderStops({ tripId: snapshot.trip.id, orderedStopIds: orderedIds, expectedVersion, actorName: caller.name });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
-    }
-
-    const stopMatch = subPath.match(/^\/stops\/([A-Za-z0-9_-]+)$/);
-    if (stopMatch) {
-      const stopId = stopMatch[1];
-      const existing = snapshot.stops.find((s) => s.id === stopId);
-      if (!existing) return json({ error: 'Stop not found.' }, 404);
-
-      if (method === 'PATCH') {
-        const merged = {
-          name: body.name ?? existing.name,
-          arrivalAt: body.arrivalAt ?? existing.arrivalAt,
-          departureAt: body.departureAt ?? existing.departureAt,
-          durationHours: body.durationHours ?? existing.durationHours,
-          notes: body.notes ?? existing.notes,
-          travelModeToNext: body.travelModeToNext ?? existing.travelModeToNext
-        };
-        const { error, value } = validateStopInput(merged);
-        if (error) return json({ error }, 400);
-        await repo.updateStop({
-          tripId: snapshot.trip.id,
-          stopId,
-          patch: {
-            ...value,
-            detail:
-              body.travelModeToNext && body.travelModeToNext !== existing.travelModeToNext
-                ? `Changed travel mode from ${existing.name} to ${value.travelModeToNext}`
-                : `Updated stop "${value.name}"`
-          },
-          expectedVersion,
-          actorName: caller.name
-        });
-        return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
-      }
-
-      if (method === 'DELETE') {
-        if (snapshot.stops.length <= 2) return json({ error: 'A trip route must keep at least origin and destination stops.' }, 400);
-        await repo.deleteStop({ tripId: snapshot.trip.id, stopId, expectedVersion, actorName: caller.name });
-        return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
-      }
-    }
-
-    if (subPath === '/expenses' && method === 'POST') {
-      if (snapshot.expenses.length >= LIMITS.MAX_EXPENSES) return json({ error: `Expense limit (${LIMITS.MAX_EXPENSES}) reached.` }, 400);
-      const { error, value } = validateExpenseInput(body, snapshot.trip.baseCurrency);
-      if (error) return json({ error }, 400);
-
-      if (!snapshot.members.some((m) => m.id === value.paidBy)) {
-        return json({ error: 'Selected payer is not a member of this trip.' }, 400);
-      }
-      if (value.stopId && !snapshot.stops.some((s) => s.id === value.stopId)) {
-        return json({ error: 'Selected stop does not belong to this trip.' }, 400);
-      }
-
-      const splitResult = resolveExpenseSplits({
-        amountMinor: value.amountMinor,
-        splitType: value.splitType,
-        expenseDate: value.expenseDate,
-        adminOverride: value.adminOverride,
-        callerIsAdmin: isTripAdmin(caller),
-        participantIds: value.participantIds,
-        exactSplits: value.exactSplits,
-        shareSplits: value.shareSplits,
-        members: snapshot.members,
-        baseCurrency: snapshot.trip.baseCurrency
-      });
-      if (splitResult.error) return json({ error: splitResult.error }, 400);
-
-      await repo.addExpense({
-        tripId: snapshot.trip.id,
-        expenseInput: value,
-        splits: splitResult.splits,
-        createdBy: caller.id,
-        actorName: caller.name,
-        expectedVersion
-      });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false), 201);
-    }
-
-    const expMatch = subPath.match(/^\/expenses\/([A-Za-z0-9_-]+)$/);
-    if (expMatch && method === 'DELETE') {
-      const existing = snapshot.expenses.find((e) => e.id === expMatch[1]);
-      if (!existing) return json({ error: 'Expense not found.' }, 404);
-      if (!isTripAdmin(caller) && existing.createdBy !== caller.id && existing.paidBy !== caller.id) {
-        return json({ error: 'Only a Trip Admin or the expense creator/payer can delete this expense.' }, 403);
-      }
-      await repo.deleteExpense({ tripId: snapshot.trip.id, expenseId: existing.id, expectedVersion, actorName: caller.name });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
-    }
-
-    // Collaborative Food, Stay, Activity & Checklist Planner routes
-    if (subPath === '/planner' && method === 'POST') {
-      if ((snapshot.plannerItems || []).length >= LIMITS.MAX_PLANNER_ITEMS) {
-        return json({ error: `Planner item limit (${LIMITS.MAX_PLANNER_ITEMS}) reached.` }, 400);
-      }
-      const { error, value } = validatePlannerItemInput(body, snapshot.trip.baseCurrency);
-      if (error) return json({ error }, 400);
-      if (value.stopId && !snapshot.stops.some((s) => s.id === value.stopId)) {
-        return json({ error: 'Selected stop does not belong to this trip.' }, 400);
-      }
-      await repo.addPlannerItem({
-        tripId: snapshot.trip.id,
-        itemInput: value,
-        createdBy: caller.id,
-        actorName: caller.name,
-        expectedVersion
-      });
-      return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false), 201);
-    }
-
-    const itemMatch = subPath.match(/^\/planner\/([A-Za-z0-9_-]+)$/);
-    if (itemMatch) {
-      const existing = (snapshot.plannerItems || []).find((p) => p.id === itemMatch[1]);
-      if (!existing) return json({ error: 'Planner item not found.' }, 404);
-
-      if (method === 'PATCH') {
-        const merged = {
-          title: body.title ?? existing.title,
-          kind: body.kind ?? existing.kind,
-          status: body.status ?? existing.status,
-          estimatedAmount: body.estimatedAmount ?? (existing.estimatedMinor / 100),
-          stopId: body.stopId !== undefined ? body.stopId : existing.stopId,
-          notes: body.notes ?? existing.notes
-        };
-        const { error, value } = validatePlannerItemInput(merged, snapshot.trip.baseCurrency);
-        if (error) return json({ error }, 400);
-        await repo.updatePlannerItem({
-          tripId: snapshot.trip.id,
-          itemId: existing.id,
-          patch: {
-            title: value.title,
-            status: value.status,
-            estimatedMinor: value.estimatedMinor,
-            stopId: value.stopId,
-            notes: value.notes,
-            detail: `${value.title} → ${value.status}`
-          },
-          expectedVersion,
-          actorName: caller.name
-        });
-        return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
-      }
-
-      if (method === 'DELETE') {
-        await repo.deletePlannerItem({ tripId: snapshot.trip.id, itemId: existing.id, expectedVersion, actorName: caller.name });
-        return json(await serializeSnapshot(await repo.getTripSnapshotByCode(joinCode), caller, false));
+    for (const handler of [handleStopRoute, handleExpenseRoute, handlePlannerRoute]) {
+      const result = await handler({ repo, snapshot, subPath, method, body, caller, expectedVersion, json });
+      if (result) {
+        return result.response || respondWithUpdatedSnapshot(repo, joinCode, caller, result.status);
       }
     }
 

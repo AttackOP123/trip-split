@@ -3,12 +3,30 @@
  */
 
 import { MEMBER_ROLES, MEMBER_STATUS, TRIP_STATUS } from '/shared/constants.js';
-import { normalizeDateInput, validateUpiId } from '/shared/validation.js';
-import { closeModal, copyToClipboard, el, formatShortDate, mount, openModal } from './dom.js';
+import { formatJoinCode, normalizeDateInput, validateUpiId } from '/shared/validation.js';
+import {
+  avatarBadge,
+  closeModal,
+  copyToClipboard,
+  el,
+  formatMoney,
+  formatShortDate,
+  mount,
+  openModal,
+  padDateTimeLocal,
+  toLocalDateTimeInputValue
+} from './dom.js';
 import { state } from './store.js';
 
+function isExitBeforeJoin(joinedAt, leftAt) {
+  if (joinedAt.length === 10 || leftAt.length === 10) {
+    return leftAt.slice(0, 10) < joinedAt.slice(0, 10);
+  }
+  return new Date(leftAt).getTime() < new Date(joinedAt).getTime();
+}
+
 function openLeaveDateModal(member, onConfirm) {
-  const dateInput = el('input', { id: 'leave-date-input', type: 'datetime-local', value: new Date().toISOString().slice(0, 16), required: true });
+  const dateInput = el('input', { id: 'leave-date-input', type: 'datetime-local', value: toLocalDateTimeInputValue(new Date()), required: true });
   const errorBox = el('div', { className: 'field-error field-full', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-warning', textContent: 'Mark Left' });
 
@@ -24,7 +42,7 @@ function openLeaveDateModal(member, onConfirm) {
         errorBox.hidden = false;
         return;
       }
-      if (normalized.slice(0, 10) < member.joinedAt.slice(0, 10)) {
+      if (isExitBeforeJoin(member.joinedAt, normalized)) {
         errorBox.textContent = 'Exit date cannot be earlier than join date.';
         errorBox.hidden = false;
         return;
@@ -52,7 +70,7 @@ function openLeaveDateModal(member, onConfirm) {
 }
 
 function openJoinDateModal(member, onConfirm) {
-  const dateInput = el('input', { id: 'join-date-input', type: 'datetime-local', value: (member.joinedAt || '').slice(0, 16), required: true });
+  const dateInput = el('input', { id: 'join-date-input', type: 'datetime-local', value: padDateTimeLocal(member.joinedAt), required: true });
   const errorBox = el('div', { className: 'field-error field-full', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Update Join Date' });
 
@@ -65,6 +83,11 @@ function openJoinDateModal(member, onConfirm) {
       const normalized = normalizeDateInput(dateInput.value);
       if (!normalized) {
         errorBox.textContent = 'Enter a valid join date and time.';
+        errorBox.hidden = false;
+        return;
+      }
+      if (member.leftAt && isExitBeforeJoin(normalized, member.leftAt)) {
+        errorBox.textContent = 'Join date cannot be later than existing exit date.';
         errorBox.hidden = false;
         return;
       }
@@ -94,24 +117,52 @@ export function renderMembersView(container, handlers) {
   const snap = state.snapshot;
   if (!snap) return;
 
-  const { trip, members, logs } = snap;
+  const { trip, members, logs, analytics } = snap;
   const viewer = snap.viewer;
   const isAdmin = viewer?.role === MEMBER_ROLES.ADMIN;
   const isActiveTrip = trip.status === TRIP_STATUS.ACTIVE;
   const shareUrl = `${window.location.origin}/?trip=${encodeURIComponent(trip.joinCode)}`;
+  const balanceById = new Map((analytics?.memberBalances || []).map((b) => [b.memberId, b]));
+
+  const formattedCode = formatJoinCode(trip.joinCode);
+  const inviteOpen = trip.inviteEnabled !== false;
 
   const inviteCard = el('div', { className: 'card' },
-    el('h2', { textContent: 'Invite Friends' }),
-    el('p', { className: 'xs muted', textContent: 'Members joining mid-trip are automatically excluded from expenses dated before their join time.' }),
+    el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;' },
+      el('div', { style: 'display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;' },
+        el('h2', { style: 'margin:0;', textContent: 'Invite Friends' }),
+        el('span', {
+          className: `pill ${inviteOpen ? 'pill-success' : 'pill-warning'}`,
+          textContent: inviteOpen ? 'Invites Open' : 'Invites Paused'
+        })
+      ),
+      isActiveTrip && isAdmin
+        ? el('div', { className: 'stop-actions' },
+            el('button', {
+              type: 'button', className: 'btn btn-ghost btn-sm',
+              onClick: () => handlers.onToggleInvite(!inviteOpen),
+              textContent: inviteOpen ? 'Pause Invites' : 'Resume Invites'
+            }),
+            el('button', {
+              type: 'button', className: 'btn btn-secondary btn-sm',
+              onClick: () => handlers.onRegenerateCode(),
+              textContent: 'Rotate Code'
+            })
+          )
+        : null
+    ),
+    el('p', { className: 'xs muted mt-sm', textContent: '8-character cryptographic join code (unambiguous characters). Rotating invalidates prior links; new joiners are automatically skipped from earlier bills.' }),
     el('div', { className: 'inline-form mt-sm', style: 'flex-wrap:wrap;' },
       el('input', { type: 'text', readonly: true, value: shareUrl, 'aria-label': 'Shareable invite link', style: 'flex:1;min-width:220px;' }),
       el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onClick: () => copyToClipboard(shareUrl, 'Invite link copied!'), textContent: 'Copy Link' }),
-      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => copyToClipboard(trip.joinCode, `Join code ${trip.joinCode} copied!`), textContent: `Code: ${trip.joinCode}` })
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm mono', onClick: () => copyToClipboard(formattedCode, `Join code ${formattedCode} copied!`), textContent: `Code: ${formattedCode}` })
     )
   );
 
-  const memberCards = members.map((m) => {
+  const memberCards = members.map((m, idx) => {
+    const label = m.displayName || m.name;
     const isSelf = viewer?.id === m.id;
+    const stat = balanceById.get(m.id);
     const controls = [];
 
     if (isActiveTrip && isAdmin) {
@@ -129,15 +180,21 @@ export function renderMembersView(container, handlers) {
     }
 
     return el('div', { className: 'list-row' },
-      el('div', {},
-        el('div', { style: 'display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.2rem;' },
-          el('span', { className: `pill ${m.role === 'admin' ? 'pill-primary' : 'pill-muted'}`, textContent: m.role === 'admin' ? 'Admin' : 'Member' }),
-          el('span', { className: `pill ${m.status === 'active' ? 'pill-success' : 'pill-warning'}`, textContent: m.status === 'active' ? 'Active' : 'Left' }),
-          isSelf ? el('span', { className: 'meta-chip', textContent: 'You' }) : null
-        ),
-        el('div', { className: 'strong', textContent: m.name }),
-        el('div', { className: 'xs muted', textContent: `Joined: ${formatShortDate(m.joinedAt)}${m.leftAt ? ` · Left: ${formatShortDate(m.leftAt)}` : ''}` }),
-        m.upiId ? el('div', { className: 'xs muted mono', textContent: `UPI: ${m.upiId}` }) : null
+      el('div', { style: 'display:flex;gap:0.65rem;align-items:flex-start;' },
+        avatarBadge(label, idx),
+        el('div', {},
+          el('div', { style: 'display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.2rem;' },
+            el('span', { className: `pill ${m.role === 'admin' ? 'pill-primary' : 'pill-muted'}`, textContent: m.role === 'admin' ? 'Admin' : 'Member' }),
+            el('span', { className: `pill ${m.status === 'active' ? 'pill-success' : 'pill-warning'}`, textContent: m.status === 'active' ? 'Active' : 'Left' }),
+            isSelf ? el('span', { className: 'meta-chip', textContent: 'You' }) : null
+          ),
+          el('div', { className: 'strong', textContent: label }),
+          el('div', { className: 'xs muted', textContent: `Joined: ${formatShortDate(m.joinedAt)}${m.leftAt ? ` · Left: ${formatShortDate(m.leftAt)}` : ''}` }),
+          stat
+            ? el('div', { className: 'xs muted', textContent: `Paid ${formatMoney(stat.paidMinor, trip.baseCurrency)} · Share ${formatMoney(stat.consumedMinor, trip.baseCurrency)}` })
+            : null,
+          m.upiId ? el('div', { className: 'xs muted mono', textContent: `UPI: ${m.upiId}` }) : null
+        )
       ),
       el('div', { className: 'stop-actions' },
         ...(isActiveTrip && (isSelf || isAdmin)
@@ -145,7 +202,7 @@ export function renderMembersView(container, handlers) {
               el('button', {
                 type: 'button', className: 'btn btn-ghost btn-sm',
                 onClick: () => {
-                  const upiInput = el('input', { type: 'text', value: m.upiId || '', placeholder: 'name@okaxis', maxlength: 80 });
+                  const upiInput = el('input', { id: 'modal-upi-input', type: 'text', value: m.upiId || '', placeholder: 'name@okaxis', maxlength: 80 });
                   const errBox = el('div', { className: 'field-error field-full', hidden: true });
                   openModal(`UPI ID for ${m.name}`, el('form', {
                     className: 'grid-form', novalidate: true,
@@ -167,7 +224,7 @@ export function renderMembersView(container, handlers) {
                       }
                     }
                   },
-                    el('div', { className: 'field field-full' }, el('label', { textContent: 'UPI ID (optional)' }), upiInput),
+                    el('div', { className: 'field field-full' }, el('label', { for: 'modal-upi-input', textContent: 'UPI ID (optional)' }), upiInput),
                     errBox,
                     el('div', { className: 'field field-full', style: 'display:flex;justify-content:flex-end;gap:0.5rem;' },
                       el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal, textContent: 'Cancel' }),

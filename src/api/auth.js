@@ -1,18 +1,21 @@
 /**
- * Cryptographic token helpers and role-based access control utilities.
+ * Cryptographic password hashing (scrypt), token helpers, CSPRNG join codes, and RBAC utilities.
  */
 
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { MEMBER_ROLES } from '../shared/constants.js';
 
 const EPHEMERAL_SECRET = randomBytes(32).toString('hex');
+
+// 32-char unambiguous alphabet (excludes 0, O, 1, I) -> 256 % 32 === 0 (zero modulo bias)
+const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function getSecret() {
   return process.env.SESSION_SECRET || EPHEMERAL_SECRET;
 }
 
 /**
- * Generates an opaque, high-entropy member session token.
+ * Generates an opaque, high-entropy session or member token.
  * @returns {string}
  */
 export function generateMemberToken() {
@@ -20,17 +23,44 @@ export function generateMemberToken() {
 }
 
 /**
- * Hashes a member session token for safe database storage.
- * @param {string} token
+ * Hashes a user password with a unique 16-byte random salt using scrypt.
+ * @param {string} password
  * @returns {string}
  */
-export function hashToken(token) {
+export function hashPassword(password) {
+  const salt = randomBytes(16).toString('hex');
+  const derived = scryptSync(String(password), salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+/**
+ * Verifies a user password against a stored `salt:hash` using timingSafeEqual.
+ * @param {string} password
+ * @param {string} storedHash
+ * @returns {boolean}
+ */
+export function verifyPassword(password, storedHash) {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const candidate = scryptSync(password, salt, 64);
+    const expected = Buffer.from(hexHash, 'hex');
+    if (candidate.length !== expected.length) return false;
+    return timingSafeEqual(candidate, expected);
+  } catch {
+    return false;
+  }
+}
+
+function hashToken(token) {
   return createHmac('sha256', getSecret()).update(String(token || '')).digest('hex');
 }
 
 /**
- * Computes a fast deterministic token hash independent of process restart for demo tokens
- * or standard SHA-256 hash when persistence across server restarts is needed without SESSION_SECRET.
+ * Computes a deterministic token digest (HMAC with SESSION_SECRET when configured, else SHA-256).
  * @param {string} token
  * @returns {string}
  */
@@ -41,47 +71,38 @@ export function stableTokenDigest(token) {
 }
 
 /**
- * Constant-time comparison between a raw token and stored digest.
- * @param {string} rawToken
- * @param {string} storedDigest
- * @returns {boolean}
- */
-export function verifyToken(rawToken, storedDigest) {
-  if (!rawToken || !storedDigest) return false;
-  const candidate = Buffer.from(stableTokenDigest(rawToken), 'hex');
-  const expected = Buffer.from(storedDigest, 'hex');
-  if (candidate.length !== expected.length) return false;
-  return timingSafeEqual(candidate, expected);
-}
-
-/**
- * Generates a short human-shareable join code (6 uppercase alphanumeric chars).
+ * Generates an 8-character CSPRNG join code (40 bits of entropy, zero modulo bias).
  * @returns {string}
  */
 export function generateJoinCode() {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = randomBytes(6);
+  const bytes = randomBytes(8);
   let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += alphabet[bytes[i] % alphabet.length];
+  for (let i = 0; i < 8; i++) {
+    code += JOIN_CODE_ALPHABET[bytes[i] & 31];
   }
   return code;
 }
 
 /**
- * Extracts caller member identity from request headers.
+ * Extracts a Bearer auth token from the Authorization header.
  * @param {Request} req
- * @param {Array<{ id: string, name: string, role: string, status: string, tokenHash: string }>} members
+ * @returns {string}
  */
-export function resolveCallerMember(req, members) {
-  const rawToken = req.headers.get('x-member-token') || '';
-  if (!rawToken) return null;
-  for (const member of members) {
-    if (verifyToken(rawToken, member.tokenHash)) {
-      return member;
-    }
-  }
-  return null;
+export function extractAuthBearerToken(req) {
+  const auth = req.headers.get('authorization') || '';
+  const match = auth.match(/^Bearer\s+(\S+)$/i);
+  return match ? match[1] : '';
+}
+
+/**
+ * Extracts caller member identity strictly from an authenticated user session.
+ * @param {Request} _req
+ * @param {Array<object>} members
+ * @param {{ id: string }|null} authUser
+ */
+export function resolveCallerMember(_req, members, authUser = null) {
+  if (!authUser?.id) return null;
+  return members.find((m) => m.userId && m.userId === authUser.id) || null;
 }
 
 /**

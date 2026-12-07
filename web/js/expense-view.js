@@ -1,18 +1,18 @@
 /**
- * Uncluttered Expense Tracker view: streamlined primary inputs with progressive-disclosure
- * optional drawer (currency, restaurant tax/tip %, fixed cost, admin override), strict inline
- * validation, live exact minor-unit preview, and searchable ledger.
+ * Expense Tracker view: unified Log & Edit Expense form supporting Hotel/Food/Cab/Place names,
+ * Equal/Shares/Exact/Multi-Section (Auto + Manual) splitting, and searchable ledger.
  */
 
 import {
   CURRENCY_LIST,
-  EXPENSE_CATEGORIES,
   EXPENSE_CATEGORY_LIST,
   MEMBER_ROLES,
+  MEMBER_STATUS,
   SPLIT_TYPES
 } from '/shared/constants.js';
 import {
   convertToBaseMinor,
+  fromMinorUnits,
   getDefaultExchangeRate,
   toMinorUnits,
   validateExpenseInput
@@ -20,87 +20,172 @@ import {
 import {
   computeEqualSplits,
   computeWeightedSplits,
-  isMemberEligibleForExpense
+  isMemberEligibleForExpense,
+  resolveExpenseSplits
 } from '/shared/settlement.js';
-import { el, formatMoney, guardNumericInput, mount } from './dom.js';
+import {
+  closeModal,
+  el,
+  formatMoney,
+  getAmountStep,
+  guardNumericInput,
+  mount,
+  openModal,
+  toLocalDateInputValue
+} from './dom.js';
+import { createSectionsBuilder } from './expense-sections.js';
+import { buildExpenseLedgerCard } from './expense-ledger.js';
 import { state } from './store.js';
 
-export function renderExpenseView(container, handlers) {
-  const snap = state.snapshot;
-  if (!snap) return;
+const VENUE_PLACEHOLDERS = {
+  stay: 'e.g. Zostel Jaipur / Taj Lake Palace (Room 204)',
+  food: 'e.g. LMB Restaurant / Anjuna Beach Shack',
+  transport: 'e.g. Uber Cab / Shatabdi Express / IndiGo 6E',
+  activities: 'e.g. Amber Fort / Scuba Dive Center',
+  shopping: 'e.g. Johari Bazaar / Local Market',
+  other: 'e.g. Store, vendor, or booking reference'
+};
 
-  const { trip, members, stops, expenses } = snap;
-  const viewer = snap.viewer;
-  const canEdit = Boolean(viewer) && trip.status === 'active';
-  const isAdmin = viewer?.role === MEMBER_ROLES.ADMIN;
+function clampTripDate(trip) {
+  const today = toLocalDateInputValue(new Date());
+  if (today < trip.startDate) return trip.startDate;
+  if (today > trip.endDate) return trip.endDate;
+  return today;
+}
+
+function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, initial = null, onSubmitSuccess }) {
+  const isEditing = Boolean(initial?.id);
   const memberById = new Map(members.map((m) => [m.id, m]));
-  const stopById = new Map(stops.map((s) => [s.id, s]));
 
-  const draft = state.expenseDraft || {};
-  state.expenseDraft = null;
-
-  let splitType = SPLIT_TYPES.EQUAL;
-  let adminOverride = false;
+  let splitType = initial?.splitType || SPLIT_TYPES.EQUAL;
+  let adminOverride = Boolean(initial?.adminOverride);
   const selectedIds = new Set();
   const exactAmounts = new Map();
   const shareWeights = new Map(members.map((m) => [m.id, '1']));
 
+  if (initial?.splits) {
+    for (const sp of initial.splits) {
+      selectedIds.add(sp.memberId);
+      exactAmounts.set(sp.memberId, String(fromMinorUnits(sp.shareMinor, trip.baseCurrency)));
+    }
+  }
+
+  const initCurrency = initial?.originalCurrency || trip.baseCurrency;
+  const initAmount = initial?.originalAmountMinor
+    ? String(fromMinorUnits(initial.originalAmountMinor, initCurrency))
+    : (initial?.amount || '');
+  const initCategory = initial?.category || 'food';
+
   const titleInput = el('input', {
-    id: 'exp-title', type: 'text', maxlength: 100,
-    value: draft.title || '', placeholder: 'e.g. Jaipur Thali Dinner, Hotel, Cab', required: true
+    id: isEditing ? 'edit-exp-title' : 'exp-title', type: 'text', maxlength: 100,
+    value: initial?.title || '', placeholder: 'e.g. Group Dinner, 2-Night Room Booking, Cab Ride', required: true
+  });
+  const venueInput = el('input', {
+    id: isEditing ? 'edit-exp-venue' : 'exp-venue', type: 'text', maxlength: 100,
+    value: initial?.venueName || '', placeholder: VENUE_PLACEHOLDERS[initCategory] || VENUE_PLACEHOLDERS.other
   });
   const amountInput = guardNumericInput(el('input', {
-    id: 'exp-amount', type: 'number', min: '0.01', step: '0.01',
-    value: draft.amount || '', placeholder: '2400', required: true
+    id: isEditing ? 'edit-exp-amount' : 'exp-amount', type: 'number',
+    min: getAmountStep(initCurrency), step: getAmountStep(initCurrency),
+    value: initAmount, placeholder: '2400', required: true
   }));
-  const categorySelect = el('select', { id: 'exp-category' },
-    EXPENSE_CATEGORY_LIST.map((c) => el('option', { value: c.id, selected: (draft.category || 'food') === c.id }, c.label))
+  const categorySelect = el('select', { id: isEditing ? 'edit-exp-category' : 'exp-category' },
+    EXPENSE_CATEGORY_LIST.map((c) => el('option', { value: c.id, selected: initCategory === c.id }, c.label))
   );
-  const defaultDate = trip.endDate >= new Date().toISOString().slice(0, 10) ? new Date().toISOString().slice(0, 10) : trip.startDate;
-  const dateInput = el('input', { id: 'exp-date', type: 'date', value: defaultDate, required: true });
-  const paidBySelect = el('select', { id: 'exp-paidby' },
-    members.map((m) => el('option', { value: m.id, selected: viewer ? m.id === viewer.id : false }, m.name))
-  );
-  const splitTypeSelect = el('select', { id: 'exp-splittype' },
-    el('option', { value: SPLIT_TYPES.EQUAL }, 'Equal Split'),
-    el('option', { value: SPLIT_TYPES.SHARES }, 'By Shares (e.g. 2x / 1x)'),
-    el('option', { value: SPLIT_TYPES.EXACT }, 'Exact Amounts')
+  const dateInput = el('input', {
+    id: isEditing ? 'edit-exp-date' : 'exp-date', type: 'date',
+    value: (initial?.expenseDate || clampTripDate(trip)).slice(0, 10), required: true
+  });
+  const paidBySelect = el('select', { id: isEditing ? 'edit-exp-paidby' : 'exp-paidby' },
+    members.map((m) => el('option', { value: m.id, selected: (initial?.paidBy || viewer?.id) === m.id }, m.displayName || m.name))
   );
 
-  // Optional controls neatly tucked into progressive-disclosure drawer
-  const currencySelect = el('select', { id: 'exp-currency' },
-    CURRENCY_LIST.map((c) => el('option', { value: c.code, selected: c.code === trip.baseCurrency }, `${c.code} (${c.symbol})`))
-  );
-  const rateWrap = el('div', { className: 'field', hidden: true });
-  const rateInput = guardNumericInput(el('input', { id: 'exp-rate', type: 'number', min: '0.0001', step: 'any', value: '1' }));
-  rateWrap.append(el('label', { for: 'exp-rate', textContent: `Rate to ${trip.baseCurrency}` }), rateInput);
+  const splitOptions = [
+    { id: SPLIT_TYPES.EQUAL, label: 'Equal (Auto)' },
+    { id: SPLIT_TYPES.SHARES, label: 'Shares (Auto)' },
+    { id: SPLIT_TYPES.EXACT, label: `Exact (${trip.baseCurrency})` },
+    { id: SPLIT_TYPES.SECTIONS, label: 'By Sections' }
+  ];
+  const splitMethodBar = el('div', { className: 'segmented', role: 'group', 'aria-label': 'Split method' });
 
-  const taxInput = guardNumericInput(el('input', { id: 'exp-tax', type: 'number', min: '0', max: '100', step: '0.1', placeholder: '0' }));
-  const tipInput = guardNumericInput(el('input', { id: 'exp-tip', type: 'number', min: '0', max: '100', step: '0.1', placeholder: '0' }));
-  const stopSelect = el('select', { id: 'exp-stop' },
+  const currencySelect = el('select', { id: isEditing ? 'edit-exp-currency' : 'exp-currency' },
+    CURRENCY_LIST.map((c) => el('option', { value: c.code, selected: c.code === initCurrency }, `${c.code} (${c.symbol})`))
+  );
+  const rateWrap = el('div', { className: 'field', hidden: initCurrency === trip.baseCurrency });
+  const rateInput = guardNumericInput(el('input', {
+    id: isEditing ? 'edit-exp-rate' : 'exp-rate', type: 'number', min: '0.0001', step: 'any',
+    value: String(initial?.exchangeRate ?? 1)
+  }));
+  rateWrap.append(el('label', { for: rateInput.id, textContent: `Rate to ${trip.baseCurrency}` }), rateInput);
+
+  const taxInput = guardNumericInput(el('input', { id: isEditing ? 'edit-exp-tax' : 'exp-tax', type: 'number', min: '0', max: '100', step: '0.1', placeholder: '0' }));
+  const tipInput = guardNumericInput(el('input', { id: isEditing ? 'edit-exp-tip' : 'exp-tip', type: 'number', min: '0', max: '100', step: '0.1', placeholder: '0' }));
+  const stopSelect = el('select', { id: isEditing ? 'edit-exp-stop' : 'exp-stop' },
     el('option', { value: '' }, 'General / Whole Trip'),
-    stops.map((s) => el('option', { value: s.id, selected: draft.stopId === s.id }, s.name))
+    stops.map((s) => el('option', { value: s.id, selected: (initial?.stopId || '') === s.id }, s.name))
   );
-  const notesInput = el('input', { id: 'exp-notes', type: 'text', maxlength: 200, placeholder: 'Optional receipt note' });
-  const fixedCheckbox = el('input', { id: 'exp-fixed', type: 'checkbox' });
-  const overrideCheckbox = el('input', { id: 'exp-override', type: 'checkbox' });
+  const notesInput = el('input', { id: isEditing ? 'edit-exp-notes' : 'exp-notes', type: 'text', maxlength: 200, value: initial?.notes || '', placeholder: 'Optional receipt note' });
+  const fixedCheckbox = el('input', { id: isEditing ? 'edit-exp-fixed' : 'exp-fixed', type: 'checkbox', checked: Boolean(initial?.isFixedCost) });
+  const overrideCheckbox = el('input', { id: isEditing ? 'edit-exp-override' : 'exp-override', type: 'checkbox', checked: adminOverride });
 
+  const quickBar = el('div', { className: 'quick-select-bar' });
   const participantsContainer = el('div', { className: 'participant-grid' });
   const previewBox = el('div', { className: 'card-inset mt-sm small', 'aria-live': 'polite' });
   const formErrorBox = el('div', { className: 'field-error field-full', hidden: true });
   const submitBtn = el('button', {
     type: 'submit', className: 'btn btn-primary', disabled: !canEdit,
-    textContent: canEdit ? 'Save Expense' : 'Join Trip to Log Expenses'
+    textContent: isEditing ? 'Save Changes' : (canEdit ? 'Save Expense' : (viewer?.status === MEMBER_STATUS.LEFT ? 'Read-Only (You Left Trip)' : 'Join Trip to Log Expenses'))
   });
+
+  const sectionsBuilder = createSectionsBuilder({
+    members,
+    getExpenseDate: () => dateInput.value || trip.startDate,
+    getAdminOverride: () => adminOverride,
+    isAdmin,
+    canEdit,
+    getCurrency: () => currencySelect.value,
+    initialSections: initial?.sections || [],
+    onSectionsChanged: () => {
+      if (splitType === SPLIT_TYPES.SECTIONS) {
+        amountInput.value = sectionsBuilder.getSubtotalMajorString();
+      }
+      updateSplitPreview();
+    }
+  });
+
+  function renderSplitMethodBar() {
+    mount(
+      splitMethodBar,
+      splitOptions.map((opt) =>
+        el('button', {
+          type: 'button',
+          className: `seg-btn ${splitType === opt.id ? 'is-active' : ''}`,
+          disabled: !canEdit,
+          onClick: () => {
+            splitType = opt.id;
+            renderSplitMethodBar();
+            refreshParticipants({ resetSelection: false });
+          },
+          textContent: opt.label
+        })
+      )
+    );
+  }
 
   function syncCurrencyRateVisibility() {
     const chosen = currencySelect.value;
+    amountInput.step = getAmountStep(chosen);
+    amountInput.min = getAmountStep(chosen);
     if (chosen === trip.baseCurrency) {
       rateWrap.hidden = true;
       rateInput.value = '1';
     } else {
       rateWrap.hidden = false;
       rateInput.value = String(getDefaultExchangeRate(chosen, trip.baseCurrency));
+    }
+    if (splitType === SPLIT_TYPES.SECTIONS) {
+      sectionsBuilder.refresh();
+      amountInput.value = sectionsBuilder.getSubtotalMajorString();
     }
   }
 
@@ -110,19 +195,81 @@ export function renderExpenseView(container, handlers) {
     const tax = Number(taxInput.value || 0);
     const tip = Number(tipInput.value || 0);
     if (!Number.isFinite(tax) || tax < 0 || tax > 100 || !Number.isFinite(tip) || tip < 0 || tip > 100) return null;
-    const origTotal = Math.round(subtotalMinor * (1 + (tax + tip) / 100));
+    const basisPoints = Math.round((tax + tip) * 100);
+    const origTotal = Math.round((subtotalMinor * (10000 + basisPoints)) / 10000);
     if (currencySelect.value === trip.baseCurrency) return origTotal;
     const rate = Number(rateInput.value);
     if (!Number.isFinite(rate) || rate <= 0) return null;
     return convertToBaseMinor(origTotal, currencySelect.value, trip.baseCurrency, rate);
   }
 
-  function refreshParticipants({ resetSelection = false } = {}) {
+  function renderQuickBar() {
+    const btns = [
+      el('button', {
+        type: 'button', className: 'btn btn-ghost btn-sm', disabled: !canEdit,
+        onClick: () => refreshParticipants({ selectAllEligible: true }),
+        textContent: 'All Eligible'
+      }),
+      viewer
+        ? el('button', {
+            type: 'button', className: 'btn btn-ghost btn-sm', disabled: !canEdit,
+            onClick: () => {
+              selectedIds.clear();
+              if (isMemberEligibleForExpense(viewer, dateInput.value || trip.startDate) || (isAdmin && adminOverride)) {
+                selectedIds.add(viewer.id);
+              }
+              refreshParticipants({ resetSelection: false });
+            },
+            textContent: 'Only Me'
+          })
+        : null,
+      el('button', {
+        type: 'button', className: 'btn btn-ghost btn-sm', disabled: !canEdit,
+        onClick: () => { selectedIds.clear(); refreshParticipants({ resetSelection: false }); },
+        textContent: 'Clear'
+      })
+    ];
+
+    if (splitType === SPLIT_TYPES.EXACT) {
+      btns.push(
+        el('button', {
+          type: 'button', className: 'btn btn-secondary btn-sm', disabled: !canEdit,
+          onClick: () => {
+            const totalMinor = computeBaseAmountMinor();
+            const ids = [...selectedIds];
+            if (!totalMinor || ids.length === 0) return;
+            const eq = computeEqualSplits(totalMinor, ids);
+            for (const sp of eq) exactAmounts.set(sp.memberId, String(fromMinorUnits(sp.shareMinor, trip.baseCurrency)));
+            refreshParticipants({ resetSelection: false });
+          },
+          textContent: 'Split Evenly'
+        })
+      );
+    }
+    mount(quickBar, ...btns);
+  }
+
+  function refreshParticipants({ resetSelection = false, selectAllEligible = false } = {}) {
+    const isSectionMode = splitType === SPLIT_TYPES.SECTIONS;
+    quickBar.hidden = isSectionMode;
+    participantsContainer.hidden = isSectionMode;
+    sectionsBuilder.container.hidden = !isSectionMode;
+    amountInput.readOnly = isSectionMode;
+
+    if (isSectionMode) {
+      sectionsBuilder.refresh();
+      amountInput.value = sectionsBuilder.getSubtotalMajorString();
+      updateSplitPreview();
+      return;
+    }
+
     const expDate = dateInput.value || trip.startDate;
-    if (resetSelection) {
+    if (resetSelection || selectAllEligible) {
       selectedIds.clear();
       for (const m of members) {
-        if (isMemberEligibleForExpense(m, expDate)) selectedIds.add(m.id);
+        if (isMemberEligibleForExpense(m, expDate) || (selectAllEligible && isAdmin && adminOverride)) {
+          selectedIds.add(m.id);
+        }
       }
     }
 
@@ -146,7 +293,7 @@ export function renderExpenseView(container, handlers) {
       let extraInput = null;
       if (splitType === SPLIT_TYPES.EXACT) {
         extraInput = guardNumericInput(el('input', {
-          type: 'number', min: '0', step: '0.01', placeholder: '0',
+          type: 'number', min: '0', step: getAmountStep(trip.baseCurrency), placeholder: '0',
           disabled: disabled || !canEdit,
           value: exactAmounts.get(m.id) ?? '',
           'aria-label': `Exact amount for ${m.name}`,
@@ -167,6 +314,10 @@ export function renderExpenseView(container, handlers) {
           'aria-label': `Shares for ${m.name}`,
           onInput: () => {
             shareWeights.set(m.id, extraInput.value);
+            if (Number(extraInput.value) > 0) {
+              selectedIds.add(m.id);
+              cb.checked = true;
+            }
             updateSplitPreview();
           }
         }));
@@ -183,7 +334,7 @@ export function renderExpenseView(container, handlers) {
         el('div', { style: 'display:flex;align-items:center;gap:0.45rem;' },
           cb,
           el('div', {},
-            el('div', { className: 'small strong', textContent: m.name }),
+            el('div', { className: 'small strong', textContent: m.displayName || m.name }),
             statusNote ? el('div', { className: 'xs text-negative', textContent: statusNote }) : null
           )
         ),
@@ -191,6 +342,7 @@ export function renderExpenseView(container, handlers) {
       );
     });
 
+    renderQuickBar();
     mount(participantsContainer, ...chips);
     updateSplitPreview();
   }
@@ -198,9 +350,52 @@ export function renderExpenseView(container, handlers) {
   function updateSplitPreview() {
     const totalMinor = computeBaseAmountMinor();
     if (!totalMinor) {
-      previewBox.textContent = 'Enter a positive amount to preview exact per-person shares.';
+      previewBox.textContent = splitType === SPLIT_TYPES.SECTIONS
+        ? 'Enter positive amounts in your bill sections to preview per-person totals.'
+        : 'Enter a positive amount to preview exact per-person shares.';
       return;
     }
+
+    if (splitType === SPLIT_TYPES.SECTIONS) {
+      const check = validateExpenseInput({
+        title: 'Preview',
+        category: categorySelect.value,
+        expenseDate: dateInput.value || trip.startDate,
+        amount: amountInput.value,
+        originalCurrency: currencySelect.value,
+        exchangeRate: Number(rateInput.value || 1),
+        taxPercent: taxInput.value,
+        tipPercent: tipInput.value,
+        paidBy: paidBySelect.value,
+        splitType,
+        adminOverride: isAdmin && adminOverride,
+        sections: sectionsBuilder.serializeSections()
+      }, trip.baseCurrency);
+      if (check.error) {
+        previewBox.textContent = check.error;
+        return;
+      }
+      const res = resolveExpenseSplits({
+        amountMinor: check.value.amountMinor,
+        splitType,
+        expenseDate: check.value.expenseDate,
+        adminOverride: check.value.adminOverride,
+        callerIsAdmin: isAdmin,
+        sections: check.value.sections,
+        members,
+        baseCurrency: trip.baseCurrency,
+        originalCurrency: check.value.originalCurrency
+      });
+      if (res.error) {
+        previewBox.textContent = res.error;
+        return;
+      }
+      previewBox.textContent = `Combined Total ${formatMoney(totalMinor, trip.baseCurrency)} · ${res.splits
+        .map((s) => `${memberById.get(s.memberId)?.displayName || memberById.get(s.memberId)?.name || s.memberId}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
+        .join(' · ')}`;
+      return;
+    }
+
     if (splitType === SPLIT_TYPES.EQUAL) {
       const ids = [...selectedIds];
       if (ids.length === 0) {
@@ -209,7 +404,7 @@ export function renderExpenseView(container, handlers) {
       }
       const shares = computeEqualSplits(totalMinor, ids);
       previewBox.textContent = `Total ${formatMoney(totalMinor, trip.baseCurrency)} · ${shares
-        .map((s) => `${memberById.get(s.memberId)?.name || s.memberId}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
+        .map((s) => `${memberById.get(s.memberId)?.displayName || memberById.get(s.memberId)?.name || s.memberId}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
         .join(' · ')}`;
     } else if (splitType === SPLIT_TYPES.SHARES) {
       const entries = [...selectedIds]
@@ -221,7 +416,7 @@ export function renderExpenseView(container, handlers) {
       }
       const shares = computeWeightedSplits(totalMinor, entries);
       previewBox.textContent = `Total ${formatMoney(totalMinor, trip.baseCurrency)} · ${shares
-        .map((s) => `${memberById.get(s.memberId)?.name || s.memberId}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
+        .map((s) => `${memberById.get(s.memberId)?.displayName || memberById.get(s.memberId)?.name || s.memberId}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
         .join(' · ')}`;
     } else {
       let sumMinor = 0;
@@ -236,24 +431,26 @@ export function renderExpenseView(container, handlers) {
     }
   }
 
-  dateInput.addEventListener('change', () => refreshParticipants({ resetSelection: true }));
+  categorySelect.addEventListener('change', () => {
+    venueInput.placeholder = VENUE_PLACEHOLDERS[categorySelect.value] || VENUE_PLACEHOLDERS.other;
+  });
+  dateInput.addEventListener('change', () => refreshParticipants({ resetSelection: false }));
   currencySelect.addEventListener('change', () => { syncCurrencyRateVisibility(); updateSplitPreview(); });
   rateInput.addEventListener('input', updateSplitPreview);
   amountInput.addEventListener('input', updateSplitPreview);
   taxInput.addEventListener('input', updateSplitPreview);
   tipInput.addEventListener('input', updateSplitPreview);
-  splitTypeSelect.addEventListener('change', () => { splitType = splitTypeSelect.value; refreshParticipants({ resetSelection: false }); });
   overrideCheckbox.addEventListener('change', () => { adminOverride = overrideCheckbox.checked; refreshParticipants({ resetSelection: false }); });
 
-  const optionalDrawer = el('details', { className: 'optional-drawer field-full' },
+  const optionalDrawer = el('details', { className: 'optional-drawer field-full', open: isEditing && (initCurrency !== trip.baseCurrency || initial?.isFixedCost || initial?.stopId || initial?.notes) },
     el('summary', { textContent: 'Optional: Currency, Tax/Tip %, Stop link, Fixed Cost & Override' }),
     el('div', { className: 'grid-form' },
-      el('div', { className: 'field' }, el('label', { for: 'exp-currency', textContent: 'Currency' }), currencySelect),
+      el('div', { className: 'field' }, el('label', { for: currencySelect.id, textContent: 'Currency' }), currencySelect),
       rateWrap,
-      el('div', { className: 'field' }, el('label', { for: 'exp-tax', textContent: 'Tax % (GST/VAT)' }), taxInput),
-      el('div', { className: 'field' }, el('label', { for: 'exp-tip', textContent: 'Tip / Service %' }), tipInput),
-      el('div', { className: 'field' }, el('label', { for: 'exp-stop', textContent: 'Linked Stop' }), stopSelect),
-      el('div', { className: 'field' }, el('label', { for: 'exp-notes', textContent: 'Note' }), notesInput),
+      el('div', { className: 'field' }, el('label', { for: taxInput.id, textContent: 'Tax % (GST/VAT)' }), taxInput),
+      el('div', { className: 'field' }, el('label', { for: tipInput.id, textContent: 'Tip / Service %' }), tipInput),
+      el('div', { className: 'field' }, el('label', { for: stopSelect.id, textContent: 'Linked Stop' }), stopSelect),
+      el('div', { className: 'field' }, el('label', { for: notesInput.id, textContent: 'Note' }), notesInput),
       el('div', { className: 'field field-full', style: 'display:flex;gap:1.1rem;flex-wrap:wrap;align-items:center;' },
         el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, fixedCheckbox, 'Fixed Upfront Cost (Hotel, Tickets)'),
         isAdmin
@@ -263,146 +460,125 @@ export function renderExpenseView(container, handlers) {
     )
   );
 
-  const formCard = el('div', { className: 'card' },
-    el('h2', { textContent: 'Log Expense' }),
-    el('p', { className: 'xs muted', textContent: 'Late joiners & early leavers are filtered automatically by expense date.' }),
-    el('form', {
-      className: 'grid-form mt-sm',
-      novalidate: true,
-      onSubmit: async (e) => {
-        e.preventDefault();
-        if (!canEdit) return;
-        formErrorBox.hidden = true;
-        const participantIds = [...selectedIds];
-        const payload = {
-          title: titleInput.value,
-          amount: amountInput.value,
-          originalCurrency: currencySelect.value,
-          exchangeRate: Number(rateInput.value || 1),
-          taxPercent: taxInput.value,
-          tipPercent: tipInput.value,
-          category: categorySelect.value,
-          expenseDate: dateInput.value,
-          paidBy: paidBySelect.value,
-          stopId: stopSelect.value || null,
-          notes: notesInput.value,
-          splitType,
-          isFixedCost: fixedCheckbox.checked,
-          adminOverride: isAdmin && adminOverride,
-          participantIds,
-          exactSplits: participantIds.map((id) => ({ memberId: id, amount: exactAmounts.get(id) || '0' })),
-          shareSplits: participantIds.map((id) => ({ memberId: id, shares: shareWeights.get(id) ?? '1' }))
-        };
+  const form = el('form', {
+    className: 'grid-form mt-sm',
+    novalidate: true,
+    onSubmit: async (e) => {
+      e.preventDefault();
+      if (!canEdit) return;
+      formErrorBox.hidden = true;
+      const participantIds = [...selectedIds];
+      const payload = {
+        title: titleInput.value,
+        venueName: venueInput.value,
+        amount: splitType === SPLIT_TYPES.SECTIONS ? sectionsBuilder.getSubtotalMajorString() : amountInput.value,
+        originalCurrency: currencySelect.value,
+        exchangeRate: Number(rateInput.value || 1),
+        taxPercent: taxInput.value,
+        tipPercent: tipInput.value,
+        category: categorySelect.value,
+        expenseDate: dateInput.value,
+        paidBy: paidBySelect.value,
+        stopId: stopSelect.value || null,
+        notes: notesInput.value,
+        splitType,
+        isFixedCost: fixedCheckbox.checked,
+        adminOverride: isAdmin && adminOverride,
+        participantIds,
+        exactSplits: participantIds.map((id) => ({ memberId: id, amount: exactAmounts.get(id) || '0' })),
+        shareSplits: participantIds.map((id) => ({ memberId: id, shares: shareWeights.get(id) ?? '1' })),
+        sections: splitType === SPLIT_TYPES.SECTIONS ? sectionsBuilder.serializeSections() : []
+      };
 
-        const check = validateExpenseInput(payload, trip.baseCurrency);
-        if (check.error) {
-          formErrorBox.textContent = check.error;
-          formErrorBox.hidden = false;
-          return;
-        }
-
-        submitBtn.disabled = true;
-        try {
-          await handlers.onAddExpense(payload);
-        } catch (err) {
-          formErrorBox.textContent = err.message || 'Could not save expense.';
-          formErrorBox.hidden = false;
-        } finally {
-          submitBtn.disabled = !canEdit;
-        }
+      const check = validateExpenseInput(payload, trip.baseCurrency);
+      if (check.error) {
+        formErrorBox.textContent = check.error;
+        formErrorBox.hidden = false;
+        return;
       }
-    },
-      el('div', { className: 'field field-full' }, el('label', { for: 'exp-title', textContent: 'Title' }), titleInput),
-      el('div', { className: 'field' }, el('label', { for: 'exp-amount', textContent: 'Amount' }), amountInput),
-      el('div', { className: 'field' }, el('label', { for: 'exp-category', textContent: 'Category' }), categorySelect),
-      el('div', { className: 'field' }, el('label', { for: 'exp-date', textContent: 'Date' }), dateInput),
-      el('div', { className: 'field' }, el('label', { for: 'exp-paidby', textContent: 'Paid By' }), paidBySelect),
-      el('div', { className: 'field field-full' }, el('label', { for: 'exp-splittype', textContent: 'Split Method' }), splitTypeSelect),
-      optionalDrawer,
-      el('div', { className: 'field field-full' },
-        el('label', { textContent: 'Split Among' }),
-        participantsContainer,
-        previewBox
-      ),
-      formErrorBox,
-      el('div', { className: 'field field-full' }, submitBtn)
+
+      submitBtn.disabled = true;
+      try {
+        await onSubmitSuccess(payload);
+      } catch (err) {
+        formErrorBox.textContent = err.message || 'Could not save expense.';
+        formErrorBox.hidden = false;
+      } finally {
+        submitBtn.disabled = !canEdit;
+      }
+    }
+  },
+    el('div', { className: 'field field-full' }, el('label', { for: titleInput.id, textContent: 'Expense Title' }), titleInput),
+    el('div', { className: 'field field-full' }, el('label', { for: venueInput.id, textContent: 'Hotel / Restaurant / Cab / Place Name (optional)' }), venueInput),
+    el('div', { className: 'field' }, el('label', { for: categorySelect.id, textContent: 'Category' }), categorySelect),
+    el('div', { className: 'field' }, el('label', { for: amountInput.id, textContent: 'Subtotal Amount' }), amountInput),
+    el('div', { className: 'field' }, el('label', { for: dateInput.id, textContent: 'Date' }), dateInput),
+    el('div', { className: 'field' }, el('label', { for: paidBySelect.id, textContent: 'Paid By' }), paidBySelect),
+    el('div', { className: 'field field-full' }, el('label', { textContent: 'Split Method' }), splitMethodBar),
+    optionalDrawer,
+    el('div', { className: 'field field-full' },
+      el('label', { textContent: 'Split Breakdown' }),
+      quickBar,
+      participantsContainer,
+      sectionsBuilder.container,
+      previewBox
+    ),
+    formErrorBox,
+    el('div', { className: 'field field-full', style: 'display:flex;justify-content:flex-end;gap:0.5rem;' },
+      isEditing ? el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal, textContent: 'Cancel' }) : null,
+      submitBtn
     )
   );
 
-  const filterCatSelect = el('select', {
-    'aria-label': 'Filter by category',
-    onChange: () => {
-      state.expenseFilterCategory = filterCatSelect.value;
-      renderLedgerItems();
-    }
-  },
-    el('option', { value: 'all', selected: state.expenseFilterCategory === 'all' }, 'All Categories'),
-    EXPENSE_CATEGORY_LIST.map((c) => el('option', { value: c.id, selected: state.expenseFilterCategory === c.id }, c.label))
+  renderSplitMethodBar();
+  refreshParticipants({ resetSelection: !isEditing });
+  return form;
+}
+
+export function renderExpenseView(container, handlers) {
+  const snap = state.snapshot;
+  if (!snap) return;
+
+  const { trip, members, stops, expenses } = snap;
+  const viewer = snap.viewer;
+  const canEdit = Boolean(viewer) && viewer.status === MEMBER_STATUS.ACTIVE && trip.status === 'active';
+  const isAdmin = viewer?.role === MEMBER_ROLES.ADMIN;
+  const memberById = new Map(members.map((m) => [m.id, m]));
+  const stopById = new Map(stops.map((s) => [s.id, s]));
+
+  const draft = state.expenseDraft || null;
+  state.expenseDraft = null;
+
+  const formCard = el('div', { className: 'card' },
+    el('h2', { textContent: 'Log Expense' }),
+    el('p', { className: 'xs muted', textContent: 'Track hotels, restaurants, cabs, trains & sectioned bills with automatic join/leave fairness.' }),
+    buildExpenseForm({
+      trip, members, stops, viewer, canEdit, isAdmin,
+      initial: draft,
+      onSubmitSuccess: (payload) => handlers.onAddExpense(payload)
+    })
   );
 
-  const searchInput = el('input', {
-    type: 'search', placeholder: 'Search expenses...', value: state.expenseFilterQuery,
-    'aria-label': 'Search expenses',
-    onInput: () => { state.expenseFilterQuery = searchInput.value; renderLedgerItems(); }
+  const ledgerCard = buildExpenseLedgerCard({
+    trip,
+    expenses,
+    memberById,
+    stopById,
+    viewer,
+    canEdit,
+    isAdmin,
+    onEditClick: (exp) => {
+      openModal(`Edit Expense: ${exp.title}`, buildExpenseForm({
+        trip, members, stops, viewer, canEdit, isAdmin,
+        initial: exp,
+        onSubmitSuccess: async (payload) => {
+          await handlers.onEditExpense(exp.id, payload);
+          closeModal();
+        }
+      }));
+    },
+    onDeleteClick: (expenseId) => handlers.onDeleteExpense(expenseId)
   });
 
-  const ledgerList = el('div', { className: 'mt-sm' });
-
-  function renderLedgerItems() {
-    const q = state.expenseFilterQuery.trim().toLowerCase();
-    const filtered = expenses.filter((e) => {
-      if (state.expenseFilterCategory !== 'all' && e.category !== state.expenseFilterCategory) return false;
-      if (q && !e.title.toLowerCase().includes(q) && !(e.notes || '').toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      mount(ledgerList, el('p', { className: 'muted small', textContent: 'No expenses match your filter.' }));
-      return;
-    }
-
-    mount(ledgerList, ...filtered.map((exp) => {
-      const cat = EXPENSE_CATEGORIES[exp.category] || EXPENSE_CATEGORIES.other;
-      const payer = memberById.get(exp.paidBy)?.name || 'Unknown';
-      const stopName = exp.stopId ? stopById.get(exp.stopId)?.name : null;
-      const splitNames = exp.splits
-        .map((s) => `${memberById.get(s.memberId)?.name || '?'}: ${formatMoney(s.shareMinor, trip.baseCurrency)}`)
-        .join(' · ');
-      const canDelete = canEdit && (isAdmin || exp.createdBy === viewer?.id || exp.paidBy === viewer?.id);
-
-      return el('div', { className: 'list-row' },
-        el('div', {},
-          el('div', { style: 'display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.2rem;' },
-            el('span', { className: 'meta-chip', textContent: cat.label }),
-            el('span', { className: 'xs muted', textContent: exp.expenseDate.slice(0, 10) }),
-            exp.isFixedCost ? el('span', { className: 'pill pill-warning', textContent: 'Fixed' }) : null,
-            exp.adminOverride ? el('span', { className: 'pill pill-danger', textContent: 'Override' }) : null,
-            stopName ? el('span', { className: 'meta-chip', textContent: stopName }) : null
-          ),
-          el('div', { className: 'strong', textContent: exp.title }),
-          el('div', { className: 'xs muted', textContent: `Paid by ${payer} · ${exp.splitType} (${exp.splits.length})` }),
-          el('div', { className: 'xs muted', textContent: splitNames })
-        ),
-        el('div', { style: 'text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:0.3rem;' },
-          el('div', { className: 'strong', textContent: formatMoney(exp.amountMinor, trip.baseCurrency) }),
-          exp.originalCurrency !== trip.baseCurrency
-            ? el('div', { className: 'xs muted', textContent: `(${formatMoney(exp.originalAmountMinor, exp.originalCurrency)})` })
-            : null,
-          canDelete
-            ? el('button', { type: 'button', className: 'btn btn-danger btn-sm', onClick: () => handlers.onDeleteExpense(exp.id), textContent: 'Delete' })
-            : null
-        )
-      );
-    }));
-  }
-
-  const ledgerCard = el('div', { className: 'card' },
-    el('h2', { textContent: `Expenses (${expenses.length})` }),
-    el('div', { className: 'inline-form mt-sm' }, filterCatSelect, searchInput),
-    ledgerList
-  );
-
-  refreshParticipants({ resetSelection: true });
-  renderLedgerItems();
   mount(container, el('div', { className: 'split-layout' }, formCard, ledgerCard));
 }

@@ -39,19 +39,18 @@ CREATE TABLE IF NOT EXISTS trips (
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY,
   trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'member',
   status TEXT NOT NULL DEFAULT 'active',
   joined_at TEXT NOT NULL,
   left_at TEXT,
+  token_hash TEXT NOT NULL DEFAULT '',
   upi_id TEXT DEFAULT '',
-  created_at TEXT NOT NULL,
-  UNIQUE (trip_id, user_id)
+  created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_members_trip ON members(trip_id);
-CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
 
 CREATE TABLE IF NOT EXISTS stops (
   id TEXT PRIMARY KEY,
@@ -85,6 +84,8 @@ CREATE TABLE IF NOT EXISTS expenses (
   is_fixed_cost INTEGER NOT NULL DEFAULT 0,
   admin_override INTEGER NOT NULL DEFAULT 0,
   stop_id TEXT REFERENCES stops(id) ON DELETE SET NULL,
+  venue_name TEXT DEFAULT '',
+  sections_json TEXT DEFAULT '[]',
   notes TEXT DEFAULT '',
   created_by TEXT REFERENCES members(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL,
@@ -116,6 +117,21 @@ CREATE TABLE IF NOT EXISTS trip_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trip_items_trip ON trip_items(trip_id, kind);
+
+CREATE TABLE IF NOT EXISTS settlement_payments (
+  id TEXT PRIMARY KEY,
+  trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  from_member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  to_member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  amount_minor INTEGER NOT NULL,
+  method TEXT NOT NULL DEFAULT 'upi',
+  note TEXT DEFAULT '',
+  paid_at TEXT NOT NULL,
+  created_by TEXT REFERENCES members(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_settlement_payments_trip ON settlement_payments(trip_id, paid_at);
 
 CREATE TABLE IF NOT EXISTS activity_logs (
   id TEXT PRIMARY KEY,

@@ -1,19 +1,30 @@
 /**
- * All Trips Dashboard (Ongoing & Past Settled trips), Create Trip modal, and Join Trip modal.
+ * All Trips Dashboard (Ongoing & Past Settled trips), Create/Edit Trip modals, and Join Trip modal.
  */
 
 import { CURRENCY_LIST, TRAVEL_MODE_LIST, TRIP_STATUS } from '/shared/constants.js';
-import { normalizeDateInput, validateCreateTrip, validateJoinMember } from '/shared/validation.js';
+import { formatJoinCode, fromMinorUnits, normalizeDateInput, validateCreateTrip, validateJoinMember, validateUpdateTrip } from '/shared/validation.js';
 import { api } from './api-client.js';
-import { closeModal, el, formatMoney, guardNumericInput, mount, openModal, showToast } from './dom.js';
-import { saveSession, state } from './store.js';
+import {
+  closeModal,
+  el,
+  formatMoney,
+  getAmountStep,
+  guardNumericInput,
+  mount,
+  openModal,
+  showToast,
+  toLocalDateInputValue,
+  toLocalDateTimeInputValue
+} from './dom.js';
+import { state } from './store.js';
 
 export function openCreateTripModal(onTripCreated) {
-  const today = new Date().toISOString().slice(0, 10);
-  const endDefault = new Date(Date.now() + 4 * 86400000).toISOString().slice(0, 10);
+  const today = toLocalDateInputValue(new Date());
+  const endDefault = toLocalDateInputValue(new Date(Date.now() + 4 * 86400000));
 
   const nameInput = el('input', { id: 'ct-name', type: 'text', maxlength: 80, placeholder: 'e.g. Konkan Coast Roadtrip', required: true });
-  const adminInput = el('input', { id: 'ct-admin', type: 'text', maxlength: 60, placeholder: 'e.g. Aarav', required: true });
+  const adminInput = el('input', { id: 'ct-admin', type: 'text', maxlength: 60, value: state.user?.name || '', placeholder: 'e.g. Aarav', required: true });
   const originInput = el('input', { id: 'ct-origin', type: 'text', maxlength: 80, placeholder: 'e.g. Pune', required: true });
   const destInput = el('input', { id: 'ct-dest', type: 'text', maxlength: 80, placeholder: 'e.g. Goa', required: true });
   const startInput = el('input', { id: 'ct-start', type: 'date', value: today, required: true });
@@ -23,6 +34,10 @@ export function openCreateTripModal(onTripCreated) {
   const budgetInput = guardNumericInput(el('input', { id: 'ct-budget', type: 'number', min: '0', step: '0.01', placeholder: 'Optional budget' }));
   const errBox = el('div', { className: 'field-error field-full', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Create Trip' });
+
+  curSel.addEventListener('change', () => {
+    budgetInput.step = getAmountStep(curSel.value);
+  });
 
   openModal('Create New Group Trip', el('form', {
     className: 'grid-form',
@@ -50,10 +65,9 @@ export function openCreateTripModal(onTripCreated) {
       submitBtn.disabled = true;
       try {
         const created = await api.createTrip(payload);
-        saveSession(created.trip.joinCode, { memberId: created.memberId, token: created.token });
         closeModal();
         onTripCreated(created);
-        showToast(`Created "${created.trip.name}" (Code: ${created.trip.joinCode}).`);
+        showToast(`Created "${created.trip.name}" (Code: ${formatJoinCode(created.trip.joinCode)}).`);
       } catch (err) {
         errBox.textContent = err.message || 'Could not create trip.';
         errBox.hidden = false;
@@ -79,20 +93,79 @@ export function openCreateTripModal(onTripCreated) {
   ));
 }
 
-export function openJoinModal(trip, onJoined) {
-  const nameInput = el('input', { id: 'jm-name', type: 'text', maxlength: 60, placeholder: 'Your name', required: true });
-  const dateInput = el('input', { id: 'jm-date', type: 'datetime-local', value: new Date().toISOString().slice(0, 16), required: true });
-  const upiInput = el('input', { id: 'jm-upi', type: 'text', maxlength: 80, placeholder: 'Optional UPI ID (name@upi)' });
+export function openEditTripModal(trip, onSave) {
+  const nameInput = el('input', { id: 'et-name', type: 'text', maxlength: 80, value: trip.name, required: true });
+  const startInput = el('input', { id: 'et-start', type: 'date', value: trip.startDate, required: true });
+  const endInput = el('input', { id: 'et-end', type: 'date', value: trip.endDate, required: true });
+  const curBudget = trip.budgetMinor > 0 ? String(fromMinorUnits(trip.budgetMinor, trip.baseCurrency)) : '';
+  const budgetInput = guardNumericInput(el('input', {
+    id: 'et-budget', type: 'number', min: '0', step: getAmountStep(trip.baseCurrency), value: curBudget, placeholder: '0'
+  }));
   const errBox = el('div', { className: 'field-error field-full', hidden: true });
-  const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Join Trip' });
+  const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Save Changes' });
 
-  openModal(`Join "${trip.name}"`, el('form', {
+  openModal('Edit Trip Settings', el('form', {
     className: 'grid-form',
     novalidate: true,
     onSubmit: async (e) => {
       e.preventDefault();
       errBox.hidden = true;
-      const joinedAt = normalizeDateInput(dateInput.value) || new Date().toISOString();
+      const payload = {
+        name: nameInput.value,
+        startDate: startInput.value,
+        endDate: endInput.value,
+        budget: budgetInput.value
+      };
+      const check = validateUpdateTrip(payload, trip.baseCurrency);
+      if (check.error) {
+        errBox.textContent = check.error;
+        errBox.hidden = false;
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        await onSave(payload);
+        closeModal();
+      } catch (err) {
+        errBox.textContent = err.message || 'Could not update trip.';
+        errBox.hidden = false;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+  },
+    el('div', { className: 'field field-full' }, el('label', { for: 'et-name', textContent: 'Trip Name' }), nameInput),
+    el('div', { className: 'field' }, el('label', { for: 'et-start', textContent: 'Start Date' }), startInput),
+    el('div', { className: 'field' }, el('label', { for: 'et-end', textContent: 'End Date' }), endInput),
+    el('div', { className: 'field field-full' }, el('label', { for: 'et-budget', textContent: `Trip Budget (${trip.baseCurrency})` }), budgetInput),
+    errBox,
+    el('div', { className: 'field field-full', style: 'display:flex;justify-content:flex-end;gap:0.5rem;' },
+      el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal, textContent: 'Cancel' }),
+      submitBtn
+    )
+  ));
+}
+
+export function openJoinModal(trip, onJoined) {
+  const nameInput = el('input', { id: 'jm-name', type: 'text', maxlength: 60, value: state.user?.name || '', placeholder: 'Your name', required: true });
+  const dateInput = el('input', { id: 'jm-date', type: 'datetime-local', value: toLocalDateTimeInputValue(new Date()), required: true });
+  const upiInput = el('input', { id: 'jm-upi', type: 'text', maxlength: 80, value: state.user?.upiId || '', placeholder: 'Optional UPI ID (name@upi)' });
+  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Join Trip' });
+  const displayCode = formatJoinCode(trip.joinCode);
+
+  openModal(`Join Trip ${displayCode}`, el('form', {
+    className: 'grid-form',
+    novalidate: true,
+    onSubmit: async (e) => {
+      e.preventDefault();
+      errBox.hidden = true;
+      const joinedAt = normalizeDateInput(dateInput.value);
+      if (!joinedAt) {
+        errBox.textContent = 'Please select a valid join date and time.';
+        errBox.hidden = false;
+        return;
+      }
       const payload = { name: nameInput.value, joinedAt, upiId: upiInput.value };
       const check = validateJoinMember(payload);
       if (check.error) {
@@ -103,10 +176,9 @@ export function openJoinModal(trip, onJoined) {
       submitBtn.disabled = true;
       try {
         const res = await api.joinTrip(trip.joinCode, payload);
-        saveSession(trip.joinCode, { memberId: res.memberId, token: res.token });
         closeModal();
         onJoined(res);
-        showToast(`Joined ${trip.name} as ${res.viewer.name}!`);
+        showToast(`Joined ${res.trip.name} as ${res.viewer.name}!`);
       } catch (err) {
         errBox.textContent = err.message || 'Could not join trip.';
         errBox.hidden = false;
@@ -115,9 +187,16 @@ export function openJoinModal(trip, onJoined) {
       }
     }
   },
-    el('p', { className: 'small muted field-full', textContent: 'Your join date is recorded so earlier expenses are not charged to you automatically.' }),
+    el('p', { className: 'small muted field-full', textContent: 'Expenses dated before your arrival/join time are automatically skipped.' }),
     el('div', { className: 'field field-full' }, el('label', { for: 'jm-name', textContent: 'Your Name' }), nameInput),
-    el('div', { className: 'field' }, el('label', { for: 'jm-date', textContent: 'Arrival / Join Time' }), dateInput),
+    el('div', { className: 'field' },
+      el('label', { for: 'jm-date', textContent: 'Arrival / Join Time' }),
+      dateInput,
+      el('div', { className: 'quick-select-bar mt-sm' },
+        trip.startDate ? el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => { dateInput.value = `${trip.startDate}T08:00`; }, textContent: 'Trip Start' }) : null,
+        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => { dateInput.value = toLocalDateTimeInputValue(new Date()); }, textContent: 'Now' })
+      )
+    ),
     el('div', { className: 'field' }, el('label', { for: 'jm-upi', textContent: 'UPI ID (optional)' }), upiInput),
     errBox,
     el('div', { className: 'field field-full', style: 'display:flex;justify-content:flex-end;gap:0.5rem;' },
@@ -129,15 +208,38 @@ export function openJoinModal(trip, onJoined) {
 
 function renderTripCard(t, onOpenTrip) {
   const isOngoing = t.status === TRIP_STATUS.ACTIVE;
+  const pct = t.budgetMinor > 0 ? Math.min(100, Math.round(((t.totalMinor || 0) / t.budgetMinor) * 100)) : 0;
+  const overBudget = t.budgetMinor > 0 && (t.totalMinor || 0) > t.budgetMinor;
+
   return el('article', { className: 'trip-card' },
     el('div', {},
       el('div', { className: 'trip-card-top' },
         el('div', {},
+          el('div', { style: 'display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.25rem;' },
+            el('span', { className: `status-tag ${isOngoing ? 'status-active' : 'status-closed'}`, textContent: isOngoing ? 'Ongoing' : 'Settled' })
+          ),
           el('h3', { textContent: t.name }),
           el('p', { className: 'xs muted', textContent: `${t.origin} → ${t.destination} · ${t.startDate} to ${t.endDate}` })
-        ),
-        el('span', { className: `status-tag ${isOngoing ? 'status-active' : 'status-closed'}`, textContent: isOngoing ? 'Ongoing' : 'Settled' })
-      )
+        )
+      ),
+      t.budgetMinor > 0
+        ? el('div', { style: 'margin-top:0.35rem;' },
+            el('div', { className: 'xs muted', style: 'display:flex;justify-content:space-between;' },
+              el('span', { textContent: `Budget ${formatMoney(t.budgetMinor, t.baseCurrency)}` }),
+              el('span', { className: overBudget ? 'text-negative' : '', textContent: `${Math.round(((t.totalMinor || 0) / t.budgetMinor) * 100)}% used` })
+            ),
+            el('div', {
+              className: 'progress-track',
+              role: 'progressbar',
+              'aria-label': `${t.name} budget used percentage`,
+              'aria-valuemin': 0,
+              'aria-valuemax': 100,
+              'aria-valuenow': Math.min(100, pct)
+            },
+              el('div', { className: `progress-fill ${overBudget ? 'is-over' : pct >= 80 ? 'is-warn' : ''}`, style: `width:${pct}%;` })
+            )
+          )
+        : null
     ),
     el('div', { className: 'trip-card-metrics' },
       el('div', {}, el('div', { className: 'xs muted', textContent: 'Total Spend' }), el('div', { className: 'strong', textContent: formatMoney(t.totalMinor || 0, t.baseCurrency) })),
@@ -145,7 +247,7 @@ function renderTripCard(t, onOpenTrip) {
       el('div', {}, el('div', { className: 'xs muted', textContent: 'Members' }), el('div', { className: 'strong', textContent: String(t.memberCount || 0) }))
     ),
     el('div', { className: 'trip-card-footer' },
-      el('span', { className: 'meta-chip mono', textContent: t.joinCode }),
+      el('span', { className: 'meta-chip mono', textContent: formatJoinCode(t.joinCode) }),
       el('button', {
         type: 'button',
         className: `btn btn-sm ${isOngoing ? 'btn-primary' : 'btn-secondary'}`,

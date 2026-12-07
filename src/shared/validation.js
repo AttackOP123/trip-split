@@ -10,6 +10,7 @@ import {
   MEMBER_ROLES,
   PLANNER_KINDS,
   PLANNER_STATUSES,
+  SECTION_MODES,
   SPLIT_TYPES,
   TRAVEL_MODES
 } from './constants.js';
@@ -47,15 +48,95 @@ export function hasReadableChars(str) {
 }
 
 /**
- * Validates a join code format (3-16 uppercase alphanumeric, hyphen, underscore).
+ * Normalizes and validates a join code (strips spaces/hyphens, 4-16 uppercase chars).
  * @param {unknown} value
  * @returns {string|null}
  */
 export function normalizeJoinCode(value) {
   if (typeof value !== 'string') return null;
-  const code = value.trim().toUpperCase();
-  if (!/^[A-Z0-9_-]{3,16}$/.test(code)) return null;
+  const code = value.trim().toUpperCase().replace(/[\s-]+/g, '');
+  if (!/^[A-Z0-9_]{4,16}$/.test(code)) return null;
   return code;
+}
+
+/**
+ * Formats an 8-character join code as XXXX-XXXX for readable display.
+ * @param {string} code
+ * @returns {string}
+ */
+export function formatJoinCode(code) {
+  const clean = String(code || '').trim().toUpperCase();
+  return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
+}
+
+/**
+ * Produces unambiguous display names when multiple trip members share the same name
+ * (e.g., "Aman (#1)", "Aman (#2)"), keeping unique names unchanged.
+ * @param {Array<{ id: string, name: string }>} members
+ * @returns {Map<string, string>}
+ */
+export function buildMemberDisplayMap(members) {
+  const counts = new Map();
+  for (const m of members || []) {
+    const key = String(m.name || '').trim().toLowerCase();
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const seen = new Map();
+  const displayMap = new Map();
+  for (const m of members || []) {
+    const key = String(m.name || '').trim().toLowerCase();
+    if (counts.get(key) > 1) {
+      const idx = (seen.get(key) || 0) + 1;
+      seen.set(key, idx);
+      displayMap.set(m.id, `${m.name} (#${idx})`);
+    } else {
+      displayMap.set(m.id, m.name);
+    }
+  }
+  return displayMap;
+}
+
+export function normalizeEmail(value) {
+  if (typeof value !== 'string') return null;
+  const email = value.trim().toLowerCase();
+  if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return null;
+  }
+  return email;
+}
+
+export function validateRegisterUser(input) {
+  const name = cleanText(input?.name, 60);
+  if (!name || name.length < 2 || !hasReadableChars(name)) {
+    return { error: 'Full name must be at least 2 readable characters.' };
+  }
+  const email = normalizeEmail(input?.email);
+  if (!email) return { error: 'A valid email address is required.' };
+  const password = typeof input?.password === 'string' ? input.password : '';
+  if (password.length < 8 || password.length > 128) {
+    return { error: 'Password must be between 8 and 128 characters.' };
+  }
+  const upiId = validateUpiId(input?.upiId || '');
+  if (upiId === null) return { error: 'Invalid UPI ID format (expected name@bank).' };
+  return { value: { name, email, password, upiId } };
+}
+
+export function validateLoginUser(input) {
+  const email = normalizeEmail(input?.email);
+  if (!email) return { error: 'Enter a valid email address.' };
+  const password = typeof input?.password === 'string' ? input.password : '';
+  if (!password) return { error: 'Password is required.' };
+  return { value: { email, password } };
+}
+
+export function validateUpdateProfile(input) {
+  const name = cleanText(input?.name, 60);
+  if (!name || name.length < 2 || !hasReadableChars(name)) {
+    return { error: 'Full name must be at least 2 readable characters.' };
+  }
+  const upiId = validateUpiId(input?.upiId || '');
+  if (upiId === null) return { error: 'Invalid UPI ID format (expected name@bank).' };
+  return { value: { name, upiId } };
 }
 
 /**
@@ -291,7 +372,8 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
     return { error: 'Tip percentage must be between 0 and 100.' };
   }
 
-  const originalAmountMinor = Math.round(baseSubtotalMinor * (1 + (taxPercent + tipPercent) / 100));
+  const basisPoints = Math.round((taxPercent + tipPercent) * 100);
+  const originalAmountMinor = Math.round((baseSubtotalMinor * (10000 + basisPoints)) / 10000);
   if (!Number.isSafeInteger(originalAmountMinor) || originalAmountMinor <= 0) {
     return { error: 'Calculated expense total must be positive.' };
   }
@@ -316,11 +398,49 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
   let splitType = SPLIT_TYPES.EQUAL;
   if (input?.splitType === SPLIT_TYPES.EXACT) splitType = SPLIT_TYPES.EXACT;
   else if (input?.splitType === SPLIT_TYPES.SHARES) splitType = SPLIT_TYPES.SHARES;
+  else if (input?.splitType === SPLIT_TYPES.SECTIONS) splitType = SPLIT_TYPES.SECTIONS;
 
   const isFixedCost = Boolean(input?.isFixedCost);
   const adminOverride = Boolean(input?.adminOverride);
   const stopId = cleanText(input?.stopId || '', 64) || null;
+  const venueName = cleanText(input?.venueName || '', 100);
   const notes = cleanNotes(input?.notes || '');
+
+  let sections = [];
+  if (splitType === SPLIT_TYPES.SECTIONS) {
+    const rawSections = Array.isArray(input?.sections) ? input.sections : [];
+    if (rawSections.length === 0 || rawSections.length > LIMITS.MAX_SECTIONS) {
+      return { error: `Sectioned bills require 1 to ${LIMITS.MAX_SECTIONS} sections.` };
+    }
+    const allowedModes = new Set(Object.values(SECTION_MODES));
+    let sectionSum = 0;
+    for (let i = 0; i < rawSections.length; i++) {
+      const rawSec = rawSections[i] || {};
+      const label = cleanText(rawSec.label || '', 60);
+      if (!label || !hasReadableChars(label)) {
+        return { error: `Section ${i + 1} needs a readable title (e.g. Room, Food, Drinks).` };
+      }
+      const mode = allowedModes.has(rawSec.mode) ? rawSec.mode : SECTION_MODES.AUTO_EQUAL;
+      const secMinor = Number.isInteger(rawSec.amountMinor)
+        ? rawSec.amountMinor
+        : toMinorUnits(rawSec.amount, originalCurrency);
+      if (secMinor === null || secMinor <= 0) {
+        return { error: `Section "${label}" amount must be greater than zero.` };
+      }
+      sectionSum += secMinor;
+      sections.push({
+        label,
+        mode,
+        amountMinor: secMinor,
+        participantIds: Array.isArray(rawSec.participantIds) ? rawSec.participantIds : [],
+        exactSplits: Array.isArray(rawSec.exactSplits) ? rawSec.exactSplits : [],
+        shareSplits: Array.isArray(rawSec.shareSplits) ? rawSec.shareSplits : []
+      });
+    }
+    if (sectionSum !== baseSubtotalMinor) {
+      return { error: 'Sum of section amounts must match the bill subtotal.' };
+    }
+  }
 
   return {
     value: {
@@ -336,6 +456,8 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
       isFixedCost,
       adminOverride,
       stopId,
+      venueName,
+      sections,
       notes,
       participantIds: Array.isArray(input?.participantIds) ? input.participantIds : [],
       exactSplits: Array.isArray(input?.exactSplits) ? input.exactSplits : [],
@@ -364,4 +486,49 @@ export function validatePlannerItemInput(input, baseCurrency = 'INR') {
   return {
     value: { title, kind, status, estimatedMinor, stopId, notes }
   };
+}
+
+export function validateUpdateTrip(input, baseCurrency = 'INR') {
+  const name = cleanText(input?.name, 80);
+  if (!name || name.length < 2 || !hasReadableChars(name)) {
+    return { error: 'Trip name must be at least 2 readable characters.' };
+  }
+  const startDate = normalizeDateInput(input?.startDate);
+  const endDate = normalizeDateInput(input?.endDate);
+  if (!startDate || !endDate) return { error: 'Valid calendar start and end dates are required.' };
+  if (endDate.slice(0, 10) < startDate.slice(0, 10)) {
+    return { error: 'End date cannot be earlier than start date.' };
+  }
+  const rawBudget = input?.budget === undefined || input?.budget === null ? '' : String(input.budget).trim();
+  const budgetMinor = rawBudget === '' ? 0 : toMinorUnits(rawBudget, baseCurrency);
+  if (budgetMinor === null) return { error: 'Budget must be a valid non-negative amount.' };
+  return {
+    value: {
+      name,
+      startDate: startDate.slice(0, 10),
+      endDate: endDate.slice(0, 10),
+      budgetMinor
+    }
+  };
+}
+
+export function validateSettlementPaymentInput(input, baseCurrency = 'INR') {
+  const fromMemberId = cleanText(input?.fromMemberId, 64);
+  const toMemberId = cleanText(input?.toMemberId, 64);
+  if (!fromMemberId || !toMemberId) return { error: 'Both payer and receiver are required.' };
+  if (fromMemberId === toMemberId) return { error: 'Payer and receiver cannot be the same member.' };
+
+  const amountMinor = toMinorUnits(input?.amount, baseCurrency);
+  if (amountMinor === null || amountMinor <= 0) {
+    return { error: 'Settlement amount must be greater than zero.' };
+  }
+
+  const allowedMethods = new Set(['upi', 'cash', 'bank', 'card', 'other']);
+  const rawMethod = cleanText(input?.method || 'upi', 24).toLowerCase();
+  const method = allowedMethods.has(rawMethod) ? rawMethod : 'other';
+  const note = cleanText(input?.note || '', 160);
+  const paidAt = input?.paidAt ? normalizeDateInput(input.paidAt) : new Date().toISOString();
+  if (!paidAt) return { error: 'Invalid payment date/time.' };
+
+  return { value: { fromMemberId, toMemberId, amountMinor, method, note, paidAt } };
 }

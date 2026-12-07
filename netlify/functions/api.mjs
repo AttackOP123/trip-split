@@ -16,12 +16,12 @@ function getRepo() {
 }
 
 export default async (req) => {
-  const dbUrl = process.env.DATABASE_URL || process.env.NETLIFY_DB_URL;
+  const dbUrl = process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || process.env.NETLIFY_DB_URL;
   if (!dbUrl && process.env.NETLIFY === 'true') {
     return new Response(
       JSON.stringify({
         error:
-          'DATABASE_URL is not configured in Netlify Environment Variables. Add a free Neon or Supabase PostgreSQL connection string and redeploy.'
+          'DATABASE_URL is not configured in Netlify Environment Variables. Add your Supabase Session/Transaction Pooler PostgreSQL URL and redeploy.'
       }),
       {
         status: 503,

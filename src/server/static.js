@@ -24,7 +24,8 @@ const STATIC_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
-  'Cross-Origin-Resource-Policy': 'same-origin'
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
 };
 
 function computeWeakEtag(stat, buf) {
@@ -44,7 +45,12 @@ export function createStaticHandler({ webDir, sharedDir }) {
       return { status: 405, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Method not allowed' };
     }
 
-    const pathname = decodeURIComponent(new URL(reqUrl, 'http://localhost').pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(reqUrl, 'http://localhost').pathname);
+    } catch {
+      return { status: 400, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Bad request' };
+    }
     let baseDir = rootWeb;
     let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
 

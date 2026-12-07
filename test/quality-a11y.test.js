@@ -12,9 +12,10 @@ test('Static quality & security hygiene linter passes', () => {
   assert.match(out, /passed/);
 });
 
-test('HTML & CSS enforce semantic landmarks, ARIA live regions, and contrast/motion accessibility', () => {
+test('HTML, CSS & UI scripts enforce semantic landmarks, tablist Home/End keys, progressbar ARIA, and motion/contrast accessibility', () => {
   const html = readFileSync(resolve(ROOT, 'web/index.html'), 'utf8');
   const css = readFileSync(resolve(ROOT, 'web/styles.css'), 'utf8');
+  const mainJs = readFileSync(resolve(ROOT, 'web/js/main.js'), 'utf8');
 
   assert.match(html, /<header\b/);
   assert.match(html, /<main\b[^>]*id="main-content"/);
@@ -24,15 +25,23 @@ test('HTML & CSS enforce semantic landmarks, ARIA live regions, and contrast/mot
   assert.match(html, /aria-live="polite"/);
   assert.match(html, /<dialog\b/);
 
+  assert.match(mainJs, /Home/);
+  assert.match(mainJs, /End/);
+  assert.match(mainJs, /role:\s*'progressbar'/);
+
   assert.match(css, /prefers-contrast:\s*more/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /:focus-visible/);
 });
 
-test('Netlify configuration defines strict CSP and production build settings', () => {
+test('Netlify and static server configurations define strict CSP, Permissions-Policy, and production build settings', () => {
   const toml = readFileSync(resolve(ROOT, 'netlify.toml'), 'utf8');
+  const staticJs = readFileSync(resolve(ROOT, 'src/server/static.js'), 'utf8');
+
   assert.match(toml, /publish\s*=\s*"_site"/);
   assert.match(toml, /Content-Security-Policy/);
   assert.match(toml, /X-Frame-Options\s*=\s*"DENY"/);
   assert.match(toml, /X-Content-Type-Options\s*=\s*"nosniff"/);
+  assert.match(toml, /Permissions-Policy/);
+  assert.match(staticJs, /Permissions-Policy/);
 });
