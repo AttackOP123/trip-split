@@ -8,8 +8,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const AVATAR_PALETTE = ['#0f766e', '#2563eb', '#b45309', '#7c3aed', '#db2777', '#059669', '#dc2626', '#4338ca'];
 
 export function avatarBadge(name, index = 0) {
-  const parts = String(name || '?').trim().split(/\s+/);
-  const initials = parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}` : parts[0].slice(0, 2);
+  const parts = String(name || '?').trim().split(/\s+/).map((p) => p.replace(/^[^A-Za-z0-9]+/, '')).filter(Boolean);
+  const initials = parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}` : (parts[0] || '?').slice(0, 2);
   const color = AVATAR_PALETTE[Math.abs(index) % AVATAR_PALETTE.length];
   return el('span', {
     className: 'avatar-dot',

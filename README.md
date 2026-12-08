@@ -87,4 +87,10 @@ npm run db:migrate  # Runs SQL migrations
 ---
 
 ## Screenshots
-> Screenshots of the deployed app (Route Flowchart, Expenses & Split Preview, Close-Trip Analytics & Minimized Settlement) can be captured from the live deployment URL and placed in `docs/screenshots/`.
+| Onboarding & 1-Click Demo | Multi-Stop Route Flowchart |
+| --- | --- |
+| ![TripSplit Landing & Account Access](docs/screenshots/01-landing.png) | ![Multi-Stop Route Flowchart & Jaipur Guide](docs/screenshots/02-route-flowchart.png) |
+
+| Expense Logging & Personal Impact Ledger | Closed Trip & Minimized Settlement Plan |
+| --- | --- |
+| ![Expense Tracker & Late-Joiner Ledger](docs/screenshots/03-expenses.png) | ![Closed Trip Minimized Settlement Plan](docs/screenshots/04-settlement-analytics.png) |
