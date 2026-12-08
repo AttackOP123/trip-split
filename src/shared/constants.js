@@ -80,6 +80,8 @@ export const TRIP_STATUS = Object.freeze({
   CLOSED: 'closed'
 });
 
+export const DEFAULT_TRAVEL_MODE = 'car';
+
 export const LIMITS = Object.freeze({
   MAX_TEXT: 120,
   MAX_NOTES: 600,
@@ -90,4 +92,53 @@ export const LIMITS = Object.freeze({
   MAX_SECTIONS: 20,
   MAX_AMOUNT_MAJOR: 10000000,
   MAX_BODY_BYTES: 131_072
+});
+
+export const API_LIMITS = Object.freeze({
+  MAX_JSON_BODY_BYTES: 131_072,
+  RATE_WINDOW_MS: 60_000,
+  RATE_DEFAULT_MAX: 30,
+  RATE_REGISTER_MAX: 20,
+  RATE_LOGIN_MAX: 25,
+  RATE_JOIN_MAX: 25,
+  RATE_DEMO_MAX: 15,
+  RATE_MAX_BUCKETS: 2000,
+  SESSION_TTL_DAYS: 30,
+  DEMO_SESSION_TTL_DAYS: 2,
+  AI_CACHE_MAX: 100,
+  AI_TIMEOUT_MS: 3500,
+  AI_MAX_STOPS: 6
+});
+
+export const DB_LIMITS = Object.freeze({
+  TRIP_LIST_LIMIT: 50,
+  ACTIVITY_LOG_LIMIT: 40,
+  PG_POOL_MAX_SERVERLESS: 3,
+  PG_POOL_MAX_LOCAL: 8,
+  PG_IDLE_TIMEOUT_MS: 10_000,
+  PG_CONNECT_TIMEOUT_MS: 8000
+});
+
+export const AUDIT_ACTIONS = Object.freeze({
+  TRIP_CREATED: 'trip.created',
+  TRIP_UPDATED: 'trip.updated',
+  TRIP_CLOSED: 'trip.closed',
+  TRIP_REOPENED: 'trip.reopened',
+  TRIP_INVITE_TOGGLED: 'trip.invite_toggled',
+  TRIP_CODE_ROTATED: 'trip.code_rotated',
+  TRIP_DEMO_SEEDED: 'trip.demo_seeded',
+  MEMBER_JOINED: 'member.joined',
+  MEMBER_UPDATED: 'member.updated',
+  STOP_ADDED: 'stop.added',
+  STOP_UPDATED: 'stop.updated',
+  STOP_REORDERED: 'stop.reordered',
+  STOP_DELETED: 'stop.deleted',
+  EXPENSE_ADDED: 'expense.added',
+  EXPENSE_UPDATED: 'expense.updated',
+  EXPENSE_DELETED: 'expense.deleted',
+  PLANNER_ADDED: 'planner.added',
+  PLANNER_UPDATED: 'planner.updated',
+  PLANNER_DELETED: 'planner.deleted',
+  SETTLEMENT_PAID: 'settlement.paid',
+  SETTLEMENT_REVERTED: 'settlement.reverted'
 });
