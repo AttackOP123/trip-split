@@ -125,3 +125,58 @@ test('createDatabaseAdapter respects explicit sqlitePath even when DATABASE_URL 
     else process.env.DATABASE_URL = prev;
   }
 });
+
+test('Repository reorderStops rejects duplicate stop IDs and updates order cleanly when valid', async () => {
+  const adapter = createDatabaseAdapter({ sqlitePath: ':memory:' });
+  const repo = new TripRepository(adapter);
+  await repo.migrate();
+
+  try {
+    const created = await repo.createTrip({
+      tripInput: {
+        name: 'Rajasthan Trip',
+        origin: 'Jaipur',
+        destination: 'Udaipur',
+        adminName: 'Aman',
+        startDate: '2026-12-01',
+        endDate: '2026-12-06',
+        baseCurrency: 'INR',
+        budgetMinor: 0,
+        initialMode: 'car'
+      },
+      joinCode: 'RAJASTH1',
+      adminTokenHash: stableTokenDigest('tok-aman')
+    });
+
+    await repo.insertStop({
+      tripId: created.tripId,
+      stopInput: { name: 'Pushkar', arrivalAt: '', departureAt: '', durationHours: 0, notes: '', travelModeToNext: 'bus', insertAt: 1 },
+      createdBy: created.adminId,
+      actorName: 'Aman',
+      expectedVersion: 1
+    });
+
+    await repo.insertStop({
+      tripId: created.tripId,
+      stopInput: { name: 'Ajmer', arrivalAt: '', departureAt: '', durationHours: 0, notes: '', travelModeToNext: 'bike', insertAt: 1 },
+      createdBy: created.adminId,
+      actorName: 'Aman',
+      expectedVersion: 2
+    });
+
+    const snap = await repo.getTripSnapshotByCode('RAJASTH1');
+    assert.deepEqual(snap.stops.map((s) => s.name), ['Jaipur', 'Ajmer', 'Pushkar', 'Udaipur']);
+
+    const ids = snap.stops.map((s) => s.id);
+    await assert.rejects(
+      () => repo.reorderStops({ tripId: created.tripId, orderedStopIds: [ids[0], ids[0], ids[1], ids[2]], expectedVersion: 3, actorName: 'Aman' }),
+      /without duplicates/
+    );
+
+    await repo.reorderStops({ tripId: created.tripId, orderedStopIds: [ids[0], ids[2], ids[1], ids[3]], expectedVersion: 3, actorName: 'Aman' });
+    const reordered = await repo.getTripSnapshotByCode('RAJASTH1');
+    assert.deepEqual(reordered.stops.map((s) => s.name), ['Jaipur', 'Pushkar', 'Ajmer', 'Udaipur']);
+  } finally {
+    await adapter.close();
+  }
+});

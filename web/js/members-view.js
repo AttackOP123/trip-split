@@ -3,7 +3,7 @@
  */
 
 import { MEMBER_ROLES, MEMBER_STATUS, TRIP_STATUS } from '/shared/constants.js';
-import { formatJoinCode, normalizeDateInput, validateUpiId } from '/shared/validation.js';
+import { formatJoinCode, isTimestampAfter, normalizeDateInput, validateUpiId } from '/shared/validation.js';
 import {
   avatarBadge,
   closeModal,
@@ -18,16 +18,9 @@ import {
 } from './dom.js';
 import { state } from './store.js';
 
-function isExitBeforeJoin(joinedAt, leftAt) {
-  if (joinedAt.length === 10 || leftAt.length === 10) {
-    return leftAt.slice(0, 10) < joinedAt.slice(0, 10);
-  }
-  return new Date(leftAt).getTime() < new Date(joinedAt).getTime();
-}
-
 function openLeaveDateModal(member, onConfirm) {
   const dateInput = el('input', { id: 'leave-date-input', type: 'datetime-local', value: toLocalDateTimeInputValue(new Date()), required: true });
-  const errorBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errorBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-warning', textContent: 'Mark Left' });
 
   openModal(`Mark ${member.name} as Left`, el('form', {
@@ -36,13 +29,14 @@ function openLeaveDateModal(member, onConfirm) {
     onSubmit: async (e) => {
       e.preventDefault();
       errorBox.hidden = true;
-      const normalized = normalizeDateInput(dateInput.value);
-      if (!normalized) {
+      const rawNormalized = normalizeDateInput(dateInput.value);
+      if (!rawNormalized) {
         errorBox.textContent = 'Enter a valid exit date and time.';
         errorBox.hidden = false;
         return;
       }
-      if (isExitBeforeJoin(member.joinedAt, normalized)) {
+      const normalized = rawNormalized.length > 10 ? new Date(rawNormalized).toISOString() : rawNormalized;
+      if (isTimestampAfter(member.joinedAt, normalized)) {
         errorBox.textContent = 'Exit date cannot be earlier than join date.';
         errorBox.hidden = false;
         return;
@@ -71,7 +65,7 @@ function openLeaveDateModal(member, onConfirm) {
 
 function openJoinDateModal(member, onConfirm) {
   const dateInput = el('input', { id: 'join-date-input', type: 'datetime-local', value: padDateTimeLocal(member.joinedAt), required: true });
-  const errorBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errorBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Update Join Date' });
 
   openModal(`Edit Join Date: ${member.name}`, el('form', {
@@ -80,13 +74,14 @@ function openJoinDateModal(member, onConfirm) {
     onSubmit: async (e) => {
       e.preventDefault();
       errorBox.hidden = true;
-      const normalized = normalizeDateInput(dateInput.value);
-      if (!normalized) {
+      const rawNormalized = normalizeDateInput(dateInput.value);
+      if (!rawNormalized) {
         errorBox.textContent = 'Enter a valid join date and time.';
         errorBox.hidden = false;
         return;
       }
-      if (member.leftAt && isExitBeforeJoin(normalized, member.leftAt)) {
+      const normalized = rawNormalized.length > 10 ? new Date(rawNormalized).toISOString() : rawNormalized;
+      if (member.leftAt && isTimestampAfter(normalized, member.leftAt)) {
         errorBox.textContent = 'Join date cannot be later than existing exit date.';
         errorBox.hidden = false;
         return;
@@ -203,7 +198,7 @@ export function renderMembersView(container, handlers) {
                 type: 'button', className: 'btn btn-ghost btn-sm',
                 onClick: () => {
                   const upiInput = el('input', { id: 'modal-upi-input', type: 'text', value: m.upiId || '', placeholder: 'name@okaxis', maxlength: 80 });
-                  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+                  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
                   openModal(`UPI ID for ${m.name}`, el('form', {
                     className: 'grid-form', novalidate: true,
                     onSubmit: async (e) => {

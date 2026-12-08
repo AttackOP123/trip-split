@@ -340,3 +340,76 @@ test('Multi-section bill splitting combines Automatic and Manual sections with t
   });
   assert.match(dupErr.error, /Priya \(#2\)/);
 });
+
+test('PS Sample Scenario (Rajasthan Trip): Aman, Riya, Karan, Neha late-joiner Day 4 & settlement numbers', () => {
+  const members = [
+    { id: 'aman', name: 'Aman', role: 'admin', status: 'active', joinedAt: '2026-12-01T00:00:00Z', leftAt: null },
+    { id: 'riya', name: 'Riya', role: 'member', status: 'active', joinedAt: '2026-12-01T08:00:00Z', leftAt: null },
+    { id: 'karan', name: 'Karan', role: 'member', status: 'active', joinedAt: '2026-12-01T08:00:00Z', leftAt: null },
+    { id: 'neha', name: 'Neha', role: 'member', status: 'active', joinedAt: '2026-12-04T09:00:00Z', leftAt: null }
+  ];
+
+  // Day 1: Rs 9,000 hotel paid by Aman; Neha excluded automatically
+  const hotelRes = resolveExpenseSplits({
+    amountMinor: 900000,
+    splitType: 'equal',
+    expenseDate: '2026-12-01',
+    adminOverride: false,
+    callerIsAdmin: true,
+    participantIds: members.filter((m) => isMemberEligibleForExpense(m, '2026-12-01')).map((m) => m.id),
+    members,
+    baseCurrency: 'INR'
+  });
+  assert.equal(hotelRes.splits.length, 3);
+
+  // Day 2: Rs 2,400 dinner paid by Riya; Neha excluded automatically
+  const dinnerRes = resolveExpenseSplits({
+    amountMinor: 240000,
+    splitType: 'equal',
+    expenseDate: '2026-12-02',
+    adminOverride: false,
+    callerIsAdmin: false,
+    participantIds: members.filter((m) => isMemberEligibleForExpense(m, '2026-12-02')).map((m) => m.id),
+    members,
+    baseCurrency: 'INR'
+  });
+  assert.equal(dinnerRes.splits.length, 3);
+
+  // Day 4: Rs 1,200 scooter paid by Karan; Neha joined Day 4 so all 4 included
+  const scooterRes = resolveExpenseSplits({
+    amountMinor: 120000,
+    splitType: 'equal',
+    expenseDate: '2026-12-04',
+    adminOverride: false,
+    callerIsAdmin: false,
+    participantIds: members.filter((m) => isMemberEligibleForExpense(m, '2026-12-04')).map((m) => m.id),
+    members,
+    baseCurrency: 'INR'
+  });
+  assert.equal(scooterRes.splits.length, 4);
+
+  const expenses = [
+    { id: 'e1', amountMinor: 900000, category: 'stay', expenseDate: '2026-12-01', paidBy: 'aman', splits: hotelRes.splits },
+    { id: 'e2', amountMinor: 240000, category: 'food', expenseDate: '2026-12-02', paidBy: 'riya', splits: dinnerRes.splits },
+    { id: 'e3', amountMinor: 120000, category: 'transport', expenseDate: '2026-12-04', paidBy: 'karan', splits: scooterRes.splits }
+  ];
+
+  const analytics = computeTripAnalytics({ budgetMinor: 0 }, members, expenses, []);
+  assert.equal(analytics.totalMinor, 1260000); // Rs 12,600
+
+  const byId = new Map(analytics.memberBalances.map((m) => [m.memberId, m]));
+  assert.equal(byId.get('aman').consumedMinor, 410000); // 3000 + 800 + 300
+  assert.equal(byId.get('aman').netMinor, 490000);       // +4,900
+  assert.equal(byId.get('riya').consumedMinor, 410000);
+  assert.equal(byId.get('riya').netMinor, -170000);      // -1,700
+  assert.equal(byId.get('karan').consumedMinor, 410000);
+  assert.equal(byId.get('karan').netMinor, -290000);     // -2,900
+  assert.equal(byId.get('neha').consumedMinor, 30000);
+  assert.equal(byId.get('neha').netMinor, -30000);       // -300
+
+  assert.deepEqual(analytics.transfers, [
+    { fromMemberId: 'karan', toMemberId: 'aman', amountMinor: 290000 },
+    { fromMemberId: 'riya', toMemberId: 'aman', amountMinor: 170000 },
+    { fromMemberId: 'neha', toMemberId: 'aman', amountMinor: 30000 }
+  ]);
+});

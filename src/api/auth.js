@@ -3,7 +3,7 @@
  */
 
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { MEMBER_ROLES } from '../shared/constants.js';
+import { MEMBER_ROLES, MEMBER_STATUS } from '../shared/constants.js';
 
 const EPHEMERAL_SECRET = randomBytes(32).toString('hex');
 
@@ -110,5 +110,5 @@ export function resolveCallerMember(_req, members, authUser = null) {
  * @param {object|null} caller
  */
 export function isTripAdmin(caller) {
-  return Boolean(caller && caller.role === MEMBER_ROLES.ADMIN);
+  return Boolean(caller && caller.role === MEMBER_ROLES.ADMIN && caller.status === MEMBER_STATUS.ACTIVE);
 }

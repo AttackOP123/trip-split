@@ -32,7 +32,7 @@ export function openCreateTripModal(onTripCreated) {
   const curSel = el('select', { id: 'ct-cur' }, CURRENCY_LIST.map((c) => el('option', { value: c.code, selected: c.code === 'INR' }, `${c.code} — ${c.name}`)));
   const modeSel = el('select', { id: 'ct-mode' }, TRAVEL_MODE_LIST.map((m) => el('option', { value: m.id, selected: m.id === 'car' }, m.label)));
   const budgetInput = guardNumericInput(el('input', { id: 'ct-budget', type: 'number', min: '0', step: '0.01', placeholder: 'Optional budget' }));
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Create Trip' });
 
   curSel.addEventListener('change', () => {
@@ -101,7 +101,7 @@ export function openEditTripModal(trip, onSave) {
   const budgetInput = guardNumericInput(el('input', {
     id: 'et-budget', type: 'number', min: '0', step: getAmountStep(trip.baseCurrency), value: curBudget, placeholder: '0'
   }));
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Save Changes' });
 
   openModal('Edit Trip Settings', el('form', {
@@ -150,7 +150,7 @@ export function openJoinModal(trip, onJoined) {
   const nameInput = el('input', { id: 'jm-name', type: 'text', maxlength: 60, value: state.user?.name || '', placeholder: 'Your name', required: true });
   const dateInput = el('input', { id: 'jm-date', type: 'datetime-local', value: toLocalDateTimeInputValue(new Date()), required: true });
   const upiInput = el('input', { id: 'jm-upi', type: 'text', maxlength: 80, value: state.user?.upiId || '', placeholder: 'Optional UPI ID (name@upi)' });
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Join Trip' });
   const displayCode = formatJoinCode(trip.joinCode);
 
@@ -160,12 +160,13 @@ export function openJoinModal(trip, onJoined) {
     onSubmit: async (e) => {
       e.preventDefault();
       errBox.hidden = true;
-      const joinedAt = normalizeDateInput(dateInput.value);
-      if (!joinedAt) {
+      const rawJoinedAt = normalizeDateInput(dateInput.value);
+      if (!rawJoinedAt) {
         errBox.textContent = 'Please select a valid join date and time.';
         errBox.hidden = false;
         return;
       }
+      const joinedAt = rawJoinedAt.length > 10 ? new Date(rawJoinedAt).toISOString() : rawJoinedAt;
       const payload = { name: nameInput.value, joinedAt, upiId: upiInput.value };
       const check = validateJoinMember(payload);
       if (check.error) {

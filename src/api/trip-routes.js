@@ -5,6 +5,7 @@
 import { LIMITS, MEMBER_ROLES, MEMBER_STATUS } from '../shared/constants.js';
 import {
   fromMinorUnits,
+  isTimestampAfter,
   normalizeDateInput,
   validateExpenseInput,
   validatePlannerItemInput,
@@ -14,16 +15,6 @@ import {
 } from '../shared/validation.js';
 import { resolveExpenseSplits } from '../shared/settlement.js';
 import { isTripAdmin } from './auth.js';
-
-function isOrderViolation(earlierIso, laterIso) {
-  const a = String(earlierIso || '');
-  const b = String(laterIso || '');
-  if (a.length === 10 || b.length === 10) return b.slice(0, 10) < a.slice(0, 10);
-  const ta = new Date(a).getTime();
-  const tb = new Date(b).getTime();
-  if (Number.isFinite(ta) && Number.isFinite(tb)) return tb < ta;
-  return b.slice(0, 10) < a.slice(0, 10);
-}
 
 function validateAndResolveExpense(body, snapshot, caller) {
   const { error, value } = validateExpenseInput(body, snapshot.trip.baseCurrency);
@@ -58,7 +49,15 @@ export async function handleMemberPatch({ repo, snapshot, memberId, body, caller
 
   const isSelf = caller.id === target.id;
   const admin = isTripAdmin(caller);
-  if (!admin && !isSelf) return json({ error: 'Only a Trip Admin can manage other members.' }, 403);
+  if (caller.status === MEMBER_STATUS.LEFT) {
+    const onlyOwnUpi = isSelf && body.upiId !== undefined
+      && body.joinedAt === undefined && body.role === undefined && body.status === undefined;
+    if (!onlyOwnUpi) {
+      return json({ error: 'Members who left the trip have read-only membership.' }, 403);
+    }
+  } else if (!admin && !isSelf) {
+    return json({ error: 'Only a Trip Admin can manage other members.' }, 403);
+  }
 
   const patch = {};
   const detailParts = [];
@@ -69,7 +68,7 @@ export async function handleMemberPatch({ repo, snapshot, memberId, body, caller
     if (!admin) return json({ error: 'Only a Trip Admin can edit join dates.' }, 403);
     const joinedAt = normalizeDateInput(body.joinedAt);
     if (!joinedAt) return json({ error: 'Invalid join date/time.' }, 400);
-    if (target.leftAt && isOrderViolation(joinedAt, target.leftAt)) {
+    if (target.leftAt && isTimestampAfter(joinedAt, target.leftAt)) {
       return json({ error: 'Join date cannot be later than existing exit date.' }, 400);
     }
     nextJoined = joinedAt;
@@ -99,7 +98,7 @@ export async function handleMemberPatch({ repo, snapshot, memberId, body, caller
       }
       const leftAt = body.leftAt ? normalizeDateInput(body.leftAt) : new Date().toISOString();
       if (!leftAt) return json({ error: 'Invalid exit date/time.' }, 400);
-      if (isOrderViolation(nextJoined, leftAt)) {
+      if (isTimestampAfter(nextJoined, leftAt)) {
         return json({ error: 'Exit date cannot be earlier than join date.' }, 400);
       }
       patch.status = MEMBER_STATUS.LEFT;

@@ -38,8 +38,10 @@ import {
   handleStopRoute
 } from './trip-routes.js';
 import { ConflictError } from '../db/repository.js';
+import { seedRajasthanDemoWorkspace } from '../db/demo-seed.js';
 
 const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
@@ -78,12 +80,17 @@ function json(data, status = 200, extraHeaders = {}) {
 async function readJsonBody(req) {
   try {
     const text = await req.text();
-    if (!text) return {};
-    if (text.length > 100_000) return { __tooLarge: true };
+    if (!text) return { data: {} };
+    if (Buffer.byteLength(text, 'utf8') > LIMITS.MAX_BODY_BYTES) {
+      return { errorResponse: json({ error: 'Request body too large (max 128 KB).' }, 413) };
+    }
     const parsed = JSON.parse(text);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { errorResponse: json({ error: 'Invalid JSON payload.' }, 400) };
+    }
+    return { data: parsed };
   } catch {
-    return null;
+    return { errorResponse: json({ error: 'Invalid JSON payload.' }, 400) };
   }
 }
 
@@ -171,11 +178,9 @@ export async function handleApiRequest(req, repo) {
   try {
     await ensureRepoReady(repo);
   } catch (err) {
+    console.error('Database initialization failed:', err?.message || err);
     return json(
-      {
-        error: 'Database unavailable. Configure DATABASE_URL for production or check local SQLite permissions.',
-        detail: err?.message || 'Unknown error'
-      },
+      { error: 'Database unavailable. Configure DATABASE_URL for production or check local SQLite permissions.' },
       503
     );
   }
@@ -190,8 +195,8 @@ export async function handleApiRequest(req, repo) {
     const rl = checkRateLimit(`auth-reg:${clientKey}`, { max: 20 });
     if (!rl.allowed) return json({ error: 'Too many attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
 
-    const body = await readJsonBody(req);
-    if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+    const { data: body, errorResponse } = await readJsonBody(req);
+    if (errorResponse) return errorResponse;
     const { error, value } = validateRegisterUser(body);
     if (error) return json({ error }, 400);
 
@@ -213,8 +218,8 @@ export async function handleApiRequest(req, repo) {
     const rl = checkRateLimit(`auth-login:${clientKey}`, { max: 25 });
     if (!rl.allowed) return json({ error: 'Too many login attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
 
-    const body = await readJsonBody(req);
-    if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+    const { data: body, errorResponse } = await readJsonBody(req);
+    if (errorResponse) return errorResponse;
     const { error, value } = validateLoginUser(body);
     if (error) return json({ error }, 400);
 
@@ -241,13 +246,27 @@ export async function handleApiRequest(req, repo) {
     if (!authUser) return json({ error: 'Not signed in.' }, 401);
     if (method === 'GET') return json({ user: authUser });
     if (method === 'PATCH') {
-      const body = await readJsonBody(req);
-      if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+      const { data: body, errorResponse } = await readJsonBody(req);
+      if (errorResponse) return errorResponse;
       const { error, value } = validateUpdateProfile(body);
       if (error) return json({ error }, 400);
       const updated = await repo.updateUserProfile(authUser.id, value);
       return json({ user: updated });
     }
+  }
+
+  if (path === '/api/demo' && method === 'POST') {
+    const rl = checkRateLimit(`demo:${clientKey}`, { max: 15 });
+    if (!rl.allowed) return json({ error: 'Too many demo requests. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+    const seeded = await seedRajasthanDemoWorkspace(repo, authUser);
+    const snapshot = await repo.getTripSnapshotByCode(seeded.joinCode);
+    const admin = snapshot.members.find((m) => m.id === seeded.adminId);
+    const payload = await serializeSnapshot(snapshot, admin, false);
+    return json(
+      { user: seeded.user, authToken: seeded.authToken, memberId: seeded.adminId, snapshot: payload },
+      201,
+      { ETag: buildTripEtag(snapshot.trip, admin) }
+    );
   }
 
   // All trip routes require an authenticated account session (blocks logged-out data access & IDOR)
@@ -263,8 +282,8 @@ export async function handleApiRequest(req, repo) {
   }
 
   if (path === '/api/trips' && method === 'POST') {
-    const body = await readJsonBody(req);
-    if (!body || body.__tooLarge) return json({ error: 'Invalid or oversized JSON payload.' }, 400);
+    const { data: body, errorResponse } = await readJsonBody(req);
+    if (errorResponse) return errorResponse;
     const mergedBody = !body.adminName ? { ...body, adminName: authUser.name } : body;
     const { error, value } = validateCreateTrip(mergedBody);
     if (error) return json({ error }, 400);
@@ -300,8 +319,12 @@ export async function handleApiRequest(req, repo) {
   const subPath = tripMatch[2] || '';
 
   if (subPath === '/join' && method === 'POST') {
-    const rl = checkRateLimit(`join:${clientKey}:${authUser.id}`, { max: 25 });
-    if (!rl.allowed) return json({ error: 'Too many join attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+    const rlIp = checkRateLimit(`join-ip:${clientKey}`, { max: 25 });
+    const rlUser = checkRateLimit(`join-user:${authUser.id}`, { max: 25 });
+    if (!rlIp.allowed || !rlUser.allowed) {
+      const retry = Math.max(rlIp.retryAfterSec || 0, rlUser.retryAfterSec || 0, 1);
+      return json({ error: 'Too many join attempts. Please wait and try again.' }, 429, { 'Retry-After': String(retry) });
+    }
 
     const snapshot = await repo.getTripSnapshotByCode(joinCode);
     if (!snapshot) return json({ error: `Trip "${joinCode}" not found.` }, 404);
@@ -318,8 +341,8 @@ export async function handleApiRequest(req, repo) {
       return json({ error: 'Your account is already a member of this trip.' }, 409);
     }
 
-    const body = await readJsonBody(req);
-    if (!body || body.__tooLarge) return json({ error: 'Invalid request body.' }, 400);
+    const { data: body, errorResponse } = await readJsonBody(req);
+    if (errorResponse) return errorResponse;
     const mergedJoin = {
       ...body,
       name: body.name || authUser.name,
@@ -412,10 +435,8 @@ export async function handleApiRequest(req, repo) {
     });
   }
 
-  const body = await readJsonBody(req);
-  if (body === null || body?.__tooLarge) {
-    return json({ error: 'Invalid or oversized JSON payload.' }, 400);
-  }
+  const { data: body, errorResponse } = await readJsonBody(req);
+  if (errorResponse) return errorResponse;
   const expectedVersion = body?.expectedVersion;
 
   try {
@@ -500,6 +521,8 @@ export async function handleApiRequest(req, repo) {
         409
       );
     }
-    return json({ error: err?.message || 'Internal server error.' }, 500);
+    console.error('Unhandled API error:', err?.stack || err?.message || err);
+    const status = err?.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+    return json({ error: status < 500 ? err.message : 'Internal server error.' }, status);
   }
 }

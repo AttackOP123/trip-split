@@ -10,7 +10,10 @@ function parseTemporal(value) {
   const str = String(value || '').trim();
   const isDateOnly = str.length === 10;
   const day = str.slice(0, 10);
-  const ms = new Date(isDateOnly ? `${day}T00:00:00Z` : str).getTime();
+  const iso = isDateOnly
+    ? `${day}T00:00:00Z`
+    : (/[Zz]|[+-]\d{2}:\d{2}$/.test(str) ? str : `${str}Z`);
+  const ms = new Date(iso).getTime();
   return { day, ms: Number.isNaN(ms) ? 0 : ms, isDateOnly };
 }
 
@@ -62,33 +65,47 @@ export function computeEqualSplits(totalMinor, participantIds) {
 }
 
 /**
- * Exact proportional share/weight split (e.g., 2x dinner portions vs 1x) in integer minor units.
+ * Exact proportional share/weight split in integer minor units using BigInt scaling
+ * and largest-remainder tie-breaking (sum === totalMinor always holds).
+ * @param {number} totalMinor
+ * @param {Array<{ memberId: string, shares: number }>} shareEntries
+ * @returns {Array<{ memberId: string, shareMinor: number }>}
  */
 export function computeWeightedSplits(totalMinor, shareEntries) {
+  if (!Number.isSafeInteger(totalMinor) || totalMinor <= 0) {
+    throw new Error('Expense total must be a positive integer in minor units.');
+  }
   if (!Array.isArray(shareEntries) || shareEntries.length === 0) {
     throw new Error('At least one participant with positive shares is required.');
   }
-  const positive = shareEntries.filter((e) => Number.isFinite(e.shares) && e.shares > 0);
-  const totalShares = positive.reduce((sum, e) => sum + e.shares, 0);
-  if (positive.length === 0 || totalShares <= 0) {
+  const positive = shareEntries.filter((e) => e?.memberId && Number.isFinite(e.shares) && e.shares > 0);
+  if (positive.length === 0) {
     throw new Error('Total shares must be greater than zero.');
   }
 
-  const floors = positive.map((entry, idx) => {
-    const exact = (totalMinor * entry.shares) / totalShares;
-    const base = Math.floor(exact);
+  const SCALE = 1_000_000;
+  const scaled = positive.map((entry, idx) => ({
+    memberId: entry.memberId,
+    weight: BigInt(Math.max(1, Math.round(entry.shares * SCALE))),
+    idx
+  }));
+  const totalWeight = scaled.reduce((sum, e) => sum + e.weight, 0n);
+  const totalBig = BigInt(totalMinor);
+
+  const floors = scaled.map((entry) => {
+    const numer = totalBig * entry.weight;
     return {
       memberId: entry.memberId,
-      shareMinor: base,
-      frac: exact - base,
-      idx
+      shareMinor: Number(numer / totalWeight),
+      rem: numer % totalWeight,
+      idx: entry.idx
     };
   });
 
-  let remainder = totalMinor - floors.reduce((s, f) => s + f.shareMinor, 0);
-  const byRemainder = [...floors].sort((a, b) => (b.frac - a.frac) || (a.idx - b.idx));
+  const remainder = totalMinor - floors.reduce((s, f) => s + f.shareMinor, 0);
+  const byRemainder = [...floors].sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.idx - b.idx));
   for (let i = 0; i < remainder; i++) {
-    byRemainder[i % byRemainder.length].shareMinor += 1;
+    byRemainder[i].shareMinor += 1;
   }
 
   return floors.map(({ memberId, shareMinor }) => ({ memberId, shareMinor }));
@@ -310,7 +327,9 @@ export function resolveExpenseSplits({
 }
 
 /**
- * Minimizes settlement transactions using exact-pair elimination + greedy min-cash-flow.
+ * Minimizes settlement transactions using exact-pair elimination (O(N log N)) + greedy min-cash-flow.
+ * @param {Array<{ memberId: string, netMinor: number }>} balances
+ * @returns {Array<{ fromMemberId: string, toMemberId: string, amountMinor: number }>}
  */
 export function simplifyDebts(balances) {
   const creditors = [];
@@ -326,18 +345,25 @@ export function simplifyDebts(balances) {
   debtors.sort(sortDesc);
 
   const transfers = [];
+  const creditorsByAmount = new Map();
+  for (const c of creditors) {
+    const bucket = creditorsByAmount.get(c.amount) || [];
+    bucket.push(c);
+    creditorsByAmount.set(c.amount, bucket);
+  }
 
-  for (let i = 0; i < debtors.length; i++) {
-    if (debtors[i].amount === 0) continue;
-    const matchIdx = creditors.findIndex((c) => c.amount === debtors[i].amount);
-    if (matchIdx !== -1) {
+  for (const d of debtors) {
+    if (d.amount === 0) continue;
+    const bucket = creditorsByAmount.get(d.amount);
+    if (bucket && bucket.length > 0) {
+      const matchedCreditor = bucket.shift();
       transfers.push({
-        fromMemberId: debtors[i].memberId,
-        toMemberId: creditors[matchIdx].memberId,
-        amountMinor: debtors[i].amount
+        fromMemberId: d.memberId,
+        toMemberId: matchedCreditor.memberId,
+        amountMinor: d.amount
       });
-      debtors[i].amount = 0;
-      creditors[matchIdx].amount = 0;
+      d.amount = 0;
+      matchedCreditor.amount = 0;
     }
   }
 
@@ -369,6 +395,11 @@ export function simplifyDebts(balances) {
   return transfers;
 }
 
+/**
+ * Counts irreducible pairwise debts before circular-debt simplification.
+ * @param {Array<object>} expenses
+ * @returns {number}
+ */
 function computeRawPairwiseCount(expenses) {
   const pairLedger = new Map();
   for (const exp of expenses) {
@@ -393,6 +424,16 @@ function computeRawPairwiseCount(expenses) {
   return pairLedger.size;
 }
 
+/**
+ * Computes deterministic trip spend totals, member balances, minimized settlement transfers,
+ * category/day/stop breakdowns, and budget utilization in integer minor units.
+ * @param {object} trip
+ * @param {Array<object>} members
+ * @param {Array<object>} expenses
+ * @param {Array<object>} [stops=[]]
+ * @param {Array<object>} [settlementPayments=[]]
+ * @returns {object}
+ */
 export function computeTripAnalytics(trip, members, expenses, stops = [], settlementPayments = []) {
   const displayMap = buildMemberDisplayMap(members);
   const memberStats = new Map();

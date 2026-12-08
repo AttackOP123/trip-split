@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { extname, normalize, resolve } from 'node:path';
+import { extname, normalize, resolve, sep } from 'node:path';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -62,7 +62,7 @@ export function createStaticHandler({ webDir, sharedDir }) {
     }
 
     const resolved = resolve(baseDir, normalize(relPath));
-    if (!resolved.startsWith(baseDir + '/') && resolved !== baseDir) {
+    if (!resolved.startsWith(baseDir + sep) && resolved !== baseDir) {
       return { status: 403, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Forbidden' };
     }
 

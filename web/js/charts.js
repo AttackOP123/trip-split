@@ -116,9 +116,22 @@ export function renderDayTrendChart(dayTrend, currency) {
     ...bars
   );
 
+  const srTable = el('table', { className: 'sr-only' },
+    el('caption', { textContent: 'Day-wise spending breakdown' }),
+    el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Date' }), el('th', { scope: 'col', textContent: 'Amount' }), el('th', { scope: 'col', textContent: 'Expenses' }))),
+    el('tbody', {}, dayTrend.map((d) =>
+      el('tr', {},
+        el('td', { textContent: d.date }),
+        el('td', { textContent: formatMoney(d.totalMinor, currency) }),
+        el('td', { textContent: String(d.count) })
+      )
+    ))
+  );
+
   return el('div', { className: 'card-inset' },
     el('h3', { textContent: 'Day-wise Spending Trend' }),
-    el('div', { className: 'chart-scroll' }, svg)
+    el('div', { className: 'chart-scroll' }, svg),
+    srTable
   );
 }
 

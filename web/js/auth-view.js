@@ -21,7 +21,7 @@ function buildAuthCard({ initialMode = 'register', inModal = false, onSuccess })
     const emailInput = el('input', { id: `${inModal ? 'm' : 'p'}-auth-email`, type: 'email', maxlength: 120, placeholder: 'you@example.com', required: true });
     const passInput = el('input', { id: `${inModal ? 'm' : 'p'}-auth-pass`, type: 'password', minlength: 8, maxlength: 128, placeholder: mode === 'register' ? 'Minimum 8 characters' : 'Your password', required: true });
     const upiInput = el('input', { id: `${inModal ? 'm' : 'p'}-auth-upi`, type: 'text', maxlength: 80, placeholder: 'Optional UPI ID (name@bank)' });
-    const errBox = el('div', { className: 'field-error field-full', hidden: true });
+    const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
     const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: mode === 'register' ? 'Create Account' : 'Sign In' });
 
     const form = el('form', {
@@ -101,7 +101,7 @@ export function openAuthModal(initialMode, onSuccess) {
 export function openProfileModal(user, onUpdated) {
   const nameInput = el('input', { id: 'prof-name', type: 'text', maxlength: 60, value: user.name || '', required: true });
   const upiInput = el('input', { id: 'prof-upi', type: 'text', maxlength: 80, value: user.upiId || '', placeholder: 'name@okaxis' });
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Save Profile' });
 
   openModal('Account Profile', el('form', {

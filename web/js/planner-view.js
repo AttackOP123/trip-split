@@ -39,7 +39,7 @@ function openEditPlannerModal(item, trip, stops, onSave) {
     id: 'ep-est', type: 'number', min: '0', step: getAmountStep(trip.baseCurrency), value: estVal
   }));
   const notesInput = el('input', { id: 'ep-notes', type: 'text', maxlength: 200, value: item.notes || '' });
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Save Item' });
 
   openModal(`Edit Plan Item`, el('form', {
@@ -108,7 +108,7 @@ export function renderPlannerView(container, handlers) {
     id: 'plan-est', type: 'number', min: '0', step: getAmountStep(trip.baseCurrency), placeholder: 'Optional est. cost'
   }));
   const notesInput = el('input', { id: 'plan-notes', type: 'text', maxlength: 200, placeholder: 'Reservation time, dietary notes, or assignee' });
-  const errorBox = el('div', { className: 'field-error', hidden: true });
+  const errorBox = el('div', { className: 'field-error', role: 'alert', hidden: true });
 
   const addCard = el('div', { className: 'card' },
     el('h2', { textContent: 'Add Food, Stay, Activity, or Checklist Item' }),

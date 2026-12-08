@@ -6,9 +6,6 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import pg from 'pg';
-
-const { Pool } = pg;
 
 export class ConflictError extends Error {
   constructor(message, latestVersion) {
@@ -74,32 +71,60 @@ export function createDatabaseAdapter(options = {}) {
         process.env.NETLIFY_DB_URL ??
         '');
   if (pgUrl) {
-    const pool = new Pool(buildPgPoolConfig(pgUrl));
+    let poolPromise = null;
+    const getPool = async () => {
+      if (!poolPromise) {
+        poolPromise = import('pg').then(({ default: pgMod }) => {
+          const pool = new pgMod.Pool(buildPgPoolConfig(pgUrl));
+          pool.on('error', (err) => {
+            console.error('PostgreSQL pool background error:', err?.message || err);
+          });
+          return pool;
+        });
+      }
+      return poolPromise;
+    };
+
+    const runTx = async (isolationSql, fn) => {
+      const pool = await getPool();
+      const client = await pool.connect();
+      try {
+        await client.query(isolationSql);
+        const tx = {
+          query: (sql, params = []) => client.query(sql, params)
+        };
+        const result = await fn(tx);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // ignore secondary rollback errors
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    };
 
     return {
       kind: 'postgres',
       async query(sql, params = []) {
+        const pool = await getPool();
         return pool.query(sql, params);
       },
-      async withTransaction(fn) {
-        const client = await pool.connect();
-        try {
-          await client.query('BEGIN');
-          const tx = {
-            query: (sql, params = []) => client.query(sql, params)
-          };
-          const result = await fn(tx);
-          await client.query('COMMIT');
-          return result;
-        } catch (err) {
-          await client.query('ROLLBACK');
-          throw err;
-        } finally {
-          client.release();
-        }
+      withTransaction(fn) {
+        return runTx('BEGIN', fn);
+      },
+      withReadTransaction(fn) {
+        return runTx('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', fn);
       },
       async close() {
-        await pool.end();
+        if (poolPromise) {
+          const pool = await poolPromise;
+          await pool.end();
+        }
       }
     };
   }
@@ -147,6 +172,12 @@ export function createDatabaseAdapter(options = {}) {
         }
         throw err;
       }
+    },
+    async withReadTransaction(fn) {
+      const tx = {
+        query: async (sql, params = []) => execSqliteQuery(sql, params)
+      };
+      return fn(tx);
     },
     async close() {
       db.close();

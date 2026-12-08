@@ -7,9 +7,9 @@ TripSplit is a production-ready collaborative travel workspace where groups regi
 ---
 
 ## Core Workflow
-1. **Register & Authenticate:** Users create an account (`scrypt` salted password hashing + bearer session persistence) or jump directly into an invited trip via a shareable link or join code.
+1. **Try Live Demo or Register:** Click **Try Pre-filled Demo Trip (Rajasthan)** on the home page for a 1-click interactive workspace (`Rajasthan Roadtrip (Demo)`), or create an account (`scrypt` salted password hashing + bearer session persistence) and open any trip via shareable link or join code.
 2. **Plan:** Build a shared multi-stop route (`Origin → Stops → Destination`) with per-leg travel modes (`car`, `bus`, `train`, `flight`, `bike`, `walk`), arrival/departure timings, stay duration, and notes. Insert, edit, or reorder stops anytime.
-3. **Collaborate:** Invite friends via a shareable link or 8-character CSPRNG join code (`XXXX-XXXX`). Trip Admins can pause/resume invites or rotate join codes anytime to revoke old links. Live `ETag`-cached polling + optimistic concurrency (`version` + `409 Conflict`) protect simultaneous edits.
+3. **Collaborate:** Invite friends via a shareable link or 8-character CSPRNG join code (`XXXX-XXXX`). Trip Admins can pause/resume invites or rotate join codes anytime to revoke old links. Live `ETag`-cached polling (with exponential backoff) + PostgreSQL `FOR UPDATE` row locking + optimistic concurrency (`version` + `409 Conflict`) protect simultaneous edits.
 4. **Track:** Log fixed upfront costs and daily expenses with **Hotel / Restaurant / Cab / Place Name** tracking, `Equal`, `Weighted Shares`, `Exact`, or **By Sections** (mixing Automatic + Manual splits within one bill), automatic late-joiner/early-leaver filtering, Admin overrides, personal lent/owes impact badges, and exact integer minor-unit rounding.
 5. **Settle:** View live net balances, close the trip for end-of-trip analytics charts (category donut, day-wise spend trend, paid vs. consumed comparison, spend by route stop), get a minimized settlement plan eliminating circular debts, and record actual repayments with 1-click **Mark Paid**.
 
@@ -26,21 +26,33 @@ TripSplit is a production-ready collaborative travel workspace where groups regi
 ---
 
 ## How Late-Joiner, Rounding & Debt-Simplification Logic Works
-- **Exact Minor-Unit Arithmetic:** Decimal inputs convert via string digit splitting into integer minor units (paise/cents). Tax and tip % scale via integer basis points. Remainders (`totalMinor % n`) distribute deterministically so `sum(shares) === totalMinor` always holds.
+- **Exact Minor-Unit Arithmetic:** Decimal inputs convert via string digit splitting into integer minor units (paise/cents). Tax and tip % scale via integer basis points. Weighted splits use `BigInt` micro-share scaling + largest-remainder tie-breaking, and remainders (`totalMinor % n`) distribute deterministically so `sum(shares) === totalMinor` always holds.
 - **Late-Joiner & Early-Leaver Guard:** Members are eligible only for expenses dated within `[joinedAt, leftAt]`. Admins can apply an explicit `adminOverride` when needed.
-- **Debt Simplification:** Exact-pair matching + greedy min-cash-flow eliminates circular debts (`A → B → C → A`) and guarantees at most `N - 1` transfers. Recorded settlement payments update live balances without inflating total trip spend.
+  - *Example (Pre-filled Rajasthan Demo):* Aman, Riya & Karan start on Day 1 (`₹9,000` hotel + `₹2,400` dinner → `₹3,800` each). Neha joins on Day 4 and only splits the Day 4 `₹1,200` scooter (`₹300` each). Total `₹12,600` settles in 3 transfers: Karan → Aman `₹2,900`, Riya → Aman `₹1,700`, Neha → Aman `₹300`.
+- **Debt Simplification:** `O(N log N)` exact-pair matching + greedy min-cash-flow eliminates circular debts (`A → B → C → A`) and guarantees at most `N - 1` transfers. Recorded settlement payments update live balances without inflating total trip spend.
 
 ---
 
 ## Extra Features Implemented
-1. **User Registration, Login & Profile Management:** Full `scrypt`-backed accounts linking trips across devices, plus optional guest join-link access.
+1. **1-Click Pre-filled Rajasthan Demo & User Accounts:** Evaluators can launch an isolated pre-filled Rajasthan Roadtrip demo workspace in one click (`POST /api/demo`), or register/sign in with `scrypt`-backed accounts.
 2. **CSPRNG Join Codes with Admin Controls:** Unambiguous 8-character codes (`XXXX-XXXX`), Pause/Resume Invites toggle, and instant Rotate Code revocation.
 3. **One-Click "Mark Paid" Settlement Recording & Revert:** Record UPI, cash, or bank repayments (even after closing the trip) to track remaining balances live.
 4. **Sectioned Bill Splitting (Automatic + Manual) & Hotel/Place Tracking:** Record the hotel, restaurant, cab, or venue name on any expense, and split complex bills into multiple sections where each section independently uses **Auto (Equal)**, **Auto (Shares)**, or **Manual (Exact)** per-person splits.
 5. **In-Place Expense Editing, Quick-Split Presets & Personal Impact Badges:** Edit expenses, filter/search by title/venue/notes, view Splitwise-style `"Lent ₹..."` / `"You owe ₹..."` badges, and split evenly with 1 click.
 6. **Interactive Route Flowchart & Collaborative Planner (`Food & Plans`):** Chronological SVG route flowchart with per-leg travel modes, stay hours, and stop spend, plus shared food/stay/activity/checklist planning with 1-click expense conversion.
-7. **Multi-Currency, Tax/Tip % & 4 SVG Analytics Charts:** Supports `INR`, `USD`, `EUR`, `GBP`, `AED`, `SGD`, `THB`, `JPY` (0-decimal minor factor), plus Category Donut, Day Trend, Paid vs. Consumed, and Spend by Route Stop charts.
+7. **Multi-Currency, Tax/Tip % & 4 SVG Analytics Charts:** Supports `INR`, `USD`, `EUR`, `GBP`, `AED`, `SGD`, `THB`, `JPY` (0-decimal minor factor), plus Category Donut, Day Trend (with screen-reader table fallback), Paid vs. Consumed, and Spend by Route Stop charts.
 8. **Exports & UPI Deep Links:** WhatsApp summary copy, `upi://pay` links, formula-injection-safe CSV export, JSON export, and Print/PDF.
+
+---
+
+## Environment Variables
+| Variable | Required | Description |
+| --- | --- | --- |
+| `PORT` | No (default `3000`) | HTTP port for the standalone Node server |
+| `DATABASE_URL` | Prod only | PostgreSQL connection URI (`SUPABASE_DB_URL` / `NETLIFY_DB_URL` also supported) |
+| `SQLITE_PATH` | No (default `.data/tripsplit.db`) | Local SQLite file path when `DATABASE_URL` is unset |
+| `SESSION_SECRET` | Recommended in prod | 64-char hex HMAC secret for session token digests |
+| `GEMINI_API_KEY` | No | Optional Google AI Studio key for stop travel/food tips (never used for money math) |
 
 ---
 
@@ -70,4 +82,9 @@ npm run db:migrate  # Runs SQL migrations
    - `DATABASE_URL` = your Supabase Session Pooler URI
    - `SESSION_SECRET` = random 64-char hex secret (`openssl rand -hex 32`)
    - `GEMINI_API_KEY` *(optional)* = Google AI Studio key for stop travel/food tips
-4. **Deploy:** Trigger deploy and verify `/api/health` returns `{"ok":true,"db":"postgres"}`.
+4. **Deploy:** Run `migrations/001_initial_schema.sql` and `migrations/002_indexes.sql` in Supabase (also auto-applied safely on startup) and verify `/api/health` returns `{"ok":true,"db":"postgres"}`.
+
+---
+
+## Screenshots
+> Screenshots of the deployed app (Route Flowchart, Expenses & Split Preview, Close-Trip Analytics & Minimized Settlement) can be captured from the live deployment URL and placed in `docs/screenshots/`.

@@ -194,8 +194,30 @@ export function getCurrencyInfo(code) {
 }
 
 /**
+ * Checks if an earlier ISO date/datetime occurs strictly after a later one (order violation).
+ * Compares calendar day when either value is date-only (`YYYY-MM-DD`), otherwise UTC timestamps.
+ * @param {string} earlierIso
+ * @param {string} laterIso
+ * @returns {boolean}
+ */
+export function isTimestampAfter(earlierIso, laterIso) {
+  const a = String(earlierIso || '').trim();
+  const b = String(laterIso || '').trim();
+  if (!a || !b) return false;
+  if (a.length === 10 || b.length === 10) return b.slice(0, 10) < a.slice(0, 10);
+  const norm = (s) => (/[Zz]|[+-]\d{2}:\d{2}$/.test(s) ? s : `${s}Z`);
+  const ta = new Date(norm(a)).getTime();
+  const tb = new Date(norm(b)).getTime();
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return tb < ta;
+  return b.slice(0, 10) < a.slice(0, 10);
+}
+
+/**
  * Converts a major currency input into exact integer minor units without IEEE-754 float drift.
  * Rejects negative numbers, NaN, Infinity, scientific notation, and excess precision.
+ * @param {number|string} amountMajor
+ * @param {string} [currencyCode='INR']
+ * @returns {number|null}
  */
 export function toMinorUnits(amountMajor, currencyCode = 'INR') {
   const { minorFactor } = getCurrencyInfo(currencyCode);
@@ -221,6 +243,11 @@ export function toMinorUnits(amountMajor, currencyCode = 'INR') {
 
 /**
  * Converts an integer minor amount from one currency to another accurately across minor factors.
+ * @param {number} originalMinor
+ * @param {string} fromCode
+ * @param {string} toCode
+ * @param {number} rate
+ * @returns {number}
  */
 export function convertToBaseMinor(originalMinor, fromCode, toCode, rate) {
   if (fromCode === toCode) return originalMinor;
@@ -229,11 +256,23 @@ export function convertToBaseMinor(originalMinor, fromCode, toCode, rate) {
   return Math.round((originalMinor / origFactor) * rate * baseFactor);
 }
 
+/**
+ * Converts integer minor units to major currency decimal value.
+ * @param {number} minor
+ * @param {string} [currencyCode='INR']
+ * @returns {number}
+ */
 export function fromMinorUnits(minor, currencyCode = 'INR') {
   const { minorFactor } = getCurrencyInfo(currencyCode);
   return minor / minorFactor;
 }
 
+/**
+ * Formats an integer minor amount with locale grouping and currency symbol.
+ * @param {number} minor
+ * @param {string} [currencyCode='INR']
+ * @returns {string}
+ */
 export function formatCurrency(minor, currencyCode = 'INR') {
   const info = getCurrencyInfo(currencyCode);
   const sign = minor < 0 ? '-' : '';
@@ -315,7 +354,7 @@ export function validateStopInput(input) {
   const departureAt = input?.departureAt ? normalizeDateInput(input.departureAt) : '';
   if (input?.arrivalAt && !arrivalAt) return { error: 'Invalid arrival date/time.' };
   if (input?.departureAt && !departureAt) return { error: 'Invalid departure date/time.' };
-  if (arrivalAt && departureAt && departureAt < arrivalAt) {
+  if (arrivalAt && departureAt && isTimestampAfter(arrivalAt, departureAt)) {
     return { error: 'Departure cannot be earlier than arrival.' };
   }
 

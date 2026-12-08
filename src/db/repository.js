@@ -123,51 +123,53 @@ export class TripRepository {
 
   async getTripSnapshotByCode(joinCode) {
     const code = String(joinCode || '').toUpperCase().trim();
-    const tripRes = await this.db.query('SELECT * FROM trips WHERE join_code = $1', [code]);
-    if (tripRes.rows.length === 0) return null;
-    const trip = mapTripRow(tripRes.rows[0]);
+    return this.db.withReadTransaction(async (tx) => {
+      const tripRes = await tx.query('SELECT * FROM trips WHERE join_code = $1', [code]);
+      if (tripRes.rows.length === 0) return null;
+      const trip = mapTripRow(tripRes.rows[0]);
 
-    const [membersRes, stopsRes, expensesRes, splitsRes, itemsRes, paymentsRes, logsRes] = await Promise.all([
-      this.db.query('SELECT * FROM members WHERE trip_id = $1 ORDER BY joined_at ASC, created_at ASC', [trip.id]),
-      this.db.query('SELECT * FROM stops WHERE trip_id = $1 ORDER BY position ASC', [trip.id]),
-      this.db.query('SELECT * FROM expenses WHERE trip_id = $1 ORDER BY expense_date DESC, created_at DESC', [trip.id]),
-      this.db.query(
-        `SELECT es.* FROM expense_splits es
-         INNER JOIN expenses e ON e.id = es.expense_id
-         WHERE e.trip_id = $1`,
-        [trip.id]
-      ),
-      this.db.query('SELECT * FROM trip_items WHERE trip_id = $1 ORDER BY created_at DESC', [trip.id]),
-      this.db.query('SELECT * FROM settlement_payments WHERE trip_id = $1 ORDER BY paid_at DESC, created_at DESC', [trip.id]),
-      this.db.query('SELECT * FROM activity_logs WHERE trip_id = $1 ORDER BY created_at DESC LIMIT 40', [trip.id])
-    ]);
+      const [membersRes, stopsRes, expensesRes, splitsRes, itemsRes, paymentsRes, logsRes] = await Promise.all([
+        tx.query('SELECT * FROM members WHERE trip_id = $1 ORDER BY joined_at ASC, created_at ASC', [trip.id]),
+        tx.query('SELECT * FROM stops WHERE trip_id = $1 ORDER BY position ASC', [trip.id]),
+        tx.query('SELECT * FROM expenses WHERE trip_id = $1 ORDER BY expense_date DESC, created_at DESC', [trip.id]),
+        tx.query(
+          `SELECT es.* FROM expense_splits es
+           INNER JOIN expenses e ON e.id = es.expense_id
+           WHERE e.trip_id = $1`,
+          [trip.id]
+        ),
+        tx.query('SELECT * FROM trip_items WHERE trip_id = $1 ORDER BY created_at DESC', [trip.id]),
+        tx.query('SELECT * FROM settlement_payments WHERE trip_id = $1 ORDER BY paid_at DESC, created_at DESC', [trip.id]),
+        tx.query('SELECT * FROM activity_logs WHERE trip_id = $1 ORDER BY created_at DESC LIMIT 40', [trip.id])
+      ]);
 
-    const splitsByExpense = new Map();
-    for (const s of splitsRes.rows) {
-      const list = splitsByExpense.get(s.expense_id) || [];
-      list.push({
-        memberId: s.member_id,
-        shareMinor: Number(s.share_minor),
-        isOverride: Number(s.is_override || 0)
-      });
-      splitsByExpense.set(s.expense_id, list);
-    }
+      const splitsByExpense = new Map();
+      for (const s of splitsRes.rows) {
+        const list = splitsByExpense.get(s.expense_id) || [];
+        list.push({
+          memberId: s.member_id,
+          shareMinor: Number(s.share_minor),
+          isOverride: Number(s.is_override || 0)
+        });
+        splitsByExpense.set(s.expense_id, list);
+      }
 
-    return {
-      trip,
-      members: membersRes.rows.map(mapMemberRow),
-      stops: stopsRes.rows.map(mapStopRow),
-      expenses: expensesRes.rows.map((e) => mapExpenseRow(e, splitsByExpense.get(e.id) || [])),
-      plannerItems: itemsRes.rows.map(mapPlannerItemRow),
-      settlementPayments: paymentsRes.rows.map(mapSettlementPaymentRow),
-      logs: logsRes.rows.map((l) => ({
-        id: l.id,
-        actorName: l.actor_name,
-        action: l.action,
-        detail: l.detail,
-        createdAt: l.created_at
-      }))
-    };
+      return {
+        trip,
+        members: membersRes.rows.map(mapMemberRow),
+        stops: stopsRes.rows.map(mapStopRow),
+        expenses: expensesRes.rows.map((e) => mapExpenseRow(e, splitsByExpense.get(e.id) || [])),
+        plannerItems: itemsRes.rows.map(mapPlannerItemRow),
+        settlementPayments: paymentsRes.rows.map(mapSettlementPaymentRow),
+        logs: logsRes.rows.map((l) => ({
+          id: l.id,
+          actorName: l.actor_name,
+          action: l.action,
+          detail: l.detail,
+          createdAt: l.created_at
+        }))
+      };
+    });
   }
 
   async createTrip({ tripInput, joinCode, adminTokenHash, userId = null, adminUpiId = '' }) {
@@ -216,13 +218,21 @@ export class TripRepository {
     return { tripId, adminId, joinCode };
   }
 
-  async _bumpVersionAndLog(tx, { tripId, expectedVersion, actorName, action, detail }) {
-    const now = new Date().toISOString();
-    const cur = await tx.query('SELECT version FROM trips WHERE id = $1', [tripId]);
+  async _lockTripAndCheckVersion(tx, tripId, expectedVersion) {
+    const lockClause = this.db.kind === 'postgres' ? ' FOR UPDATE' : '';
+    const cur = await tx.query(`SELECT version FROM trips WHERE id = $1${lockClause}`, [tripId]);
     const currentVersion = Number(cur.rows[0]?.version || 1);
     if (expectedVersion !== undefined && expectedVersion !== null && Number(expectedVersion) !== currentVersion) {
       throw new ConflictError('Another member updated this trip just now. Refreshing latest state.', currentVersion);
     }
+    return currentVersion;
+  }
+
+  async _bumpVersionAndLog(tx, { tripId, expectedVersion, actorName, action, detail, alreadyChecked = false }) {
+    const now = new Date().toISOString();
+    const currentVersion = alreadyChecked
+      ? Number((await tx.query('SELECT version FROM trips WHERE id = $1', [tripId])).rows[0]?.version || 1)
+      : await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
     await tx.query('UPDATE trips SET version = version + 1, updated_at = $1 WHERE id = $2', [now, tripId]);
     await tx.query(
       `INSERT INTO activity_logs (id, trip_id, actor_name, action, detail, created_at)
@@ -230,6 +240,21 @@ export class TripRepository {
       [`log_${randomUUID().slice(0, 10)}`, tripId, actorName, action, detail, now]
     );
     return currentVersion + 1;
+  }
+
+  async _insertSplitsBatch(tx, expenseId, splits) {
+    if (!splits || splits.length === 0) return;
+    const placeholders = [];
+    const params = [];
+    let idx = 1;
+    for (const sp of splits) {
+      placeholders.push(`($${idx++}, $${idx++}, $${idx++}, $${idx++})`);
+      params.push(expenseId, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0);
+    }
+    await tx.query(
+      `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override) VALUES ${placeholders.join(', ')}`,
+      params
+    );
   }
 
   async _syncTripEndpoints(tx, tripId) {
@@ -245,10 +270,11 @@ export class TripRepository {
 
   async setInviteEnabled({ tripId, inviteEnabled, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('UPDATE trips SET invite_enabled = $1 WHERE id = $2', [inviteEnabled ? 1 : 0, tripId]);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'trip.invite_toggled',
         detail: inviteEnabled ? 'Enabled invite link & join code' : 'Paused new joins via invite link'
@@ -258,10 +284,11 @@ export class TripRepository {
 
   async regenerateJoinCode({ tripId, newJoinCode, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('UPDATE trips SET join_code = $1 WHERE id = $2', [newJoinCode, tripId]);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'trip.code_rotated',
         detail: 'Generated a new invite join code (previous code invalidated)'
@@ -271,6 +298,7 @@ export class TripRepository {
 
   async updateTrip({ tripId, patch, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       const sets = [];
       const params = [];
       let idx = 1;
@@ -291,7 +319,7 @@ export class TripRepository {
       }
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'trip.updated',
         detail: patch.detail || 'Updated trip settings'
@@ -303,6 +331,7 @@ export class TripRepository {
     const now = new Date().toISOString();
     const memberId = `mem_${randomUUID().slice(0, 12)}`;
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, undefined);
       await tx.query(
         `INSERT INTO members (id, trip_id, user_id, name, role, status, joined_at, left_at, token_hash, upi_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10)`,
@@ -310,6 +339,7 @@ export class TripRepository {
       );
       await this._bumpVersionAndLog(tx, {
         tripId,
+        alreadyChecked: true,
         actorName: actorName || memberInput.name,
         action: 'member.joined',
         detail: `${memberInput.name} joined (${memberInput.joinedAt.slice(0, 10)})`
@@ -320,6 +350,7 @@ export class TripRepository {
 
   async updateMember({ tripId, memberId, patch, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       const sets = [];
       const params = [];
       let idx = 1;
@@ -341,7 +372,7 @@ export class TripRepository {
       }
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'member.updated',
         detail: patch.detail || 'Updated member status/role'
@@ -354,6 +385,7 @@ export class TripRepository {
     const stopId = `stop_${randomUUID().slice(0, 12)}`;
 
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       const { rows } = await tx.query(
         'SELECT id, position, travel_mode_to_next FROM stops WHERE trip_id = $1 ORDER BY position ASC',
         [tripId]
@@ -363,8 +395,11 @@ export class TripRepository {
         insertPos = stopInput.insertAt;
       }
 
-      for (let i = rows.length - 1; i >= insertPos; i--) {
-        await tx.query('UPDATE stops SET position = $1, updated_at = $2 WHERE id = $3 AND trip_id = $4', [i + 1, now, rows[i].id, tripId]);
+      if (insertPos < rows.length) {
+        await tx.query(
+          'UPDATE stops SET position = position + 1, updated_at = $1 WHERE trip_id = $2 AND position >= $3',
+          [now, tripId, insertPos]
+        );
       }
 
       let modeToNext = stopInput.travelModeToNext || '';
@@ -386,7 +421,7 @@ export class TripRepository {
       await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'stop.added',
         detail: `Added stop "${stopInput.name}" at position ${insertPos + 1}`
@@ -399,6 +434,7 @@ export class TripRepository {
   async updateStop({ tripId, stopId, patch, expectedVersion, actorName }) {
     const now = new Date().toISOString();
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       const fields = [];
       const params = [];
       let idx = 1;
@@ -422,7 +458,7 @@ export class TripRepository {
       await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'stop.updated',
         detail: patch.detail || 'Updated route stop or travel mode'
@@ -433,22 +469,41 @@ export class TripRepository {
   async reorderStops({ tripId, orderedStopIds, expectedVersion, actorName }) {
     const now = new Date().toISOString();
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       const { rows } = await tx.query('SELECT id FROM stops WHERE trip_id = $1', [tripId]);
       const existingSet = new Set(rows.map((r) => r.id));
-      if (orderedStopIds.length !== existingSet.size || orderedStopIds.some((id) => !existingSet.has(id))) {
-        throw new Error('Reorder list must contain every stop in the trip.');
+      const uniqueIds = new Set(orderedStopIds);
+      if (
+        orderedStopIds.length !== existingSet.size ||
+        uniqueIds.size !== existingSet.size ||
+        orderedStopIds.some((id) => !existingSet.has(id))
+      ) {
+        const err = new Error('Reorder list must contain every stop in the trip without duplicates.');
+        err.status = 400;
+        throw err;
       }
+      const posCases = [];
+      const params = [now, tripId];
+      let idx = 3;
+      const lastId = orderedStopIds[orderedStopIds.length - 1];
       for (let i = 0; i < orderedStopIds.length; i++) {
-        const isLast = i === orderedStopIds.length - 1;
-        await tx.query(
-          `UPDATE stops SET position = $1, travel_mode_to_next = CASE WHEN $2 = 1 THEN '' WHEN travel_mode_to_next = '' THEN 'car' ELSE travel_mode_to_next END, updated_at = $3 WHERE id = $4 AND trip_id = $5`,
-          [i, isLast ? 1 : 0, now, orderedStopIds[i], tripId]
-        );
+        posCases.push(`WHEN $${idx++} THEN ${i}`);
+        params.push(orderedStopIds[i]);
       }
+      const lastParamIdx = idx++;
+      params.push(lastId);
+      await tx.query(
+        `UPDATE stops
+         SET position = CASE id ${posCases.join(' ')} ELSE position END,
+             travel_mode_to_next = CASE WHEN id = $${lastParamIdx} THEN '' WHEN travel_mode_to_next = '' THEN 'car' ELSE travel_mode_to_next END,
+             updated_at = $1
+         WHERE trip_id = $2`,
+        params
+      );
       await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'stop.reordered',
         detail: 'Reordered trip route stops'
@@ -459,6 +514,7 @@ export class TripRepository {
   async deleteStop({ tripId, stopId, expectedVersion, actorName }) {
     const now = new Date().toISOString();
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('DELETE FROM stops WHERE id = $1 AND trip_id = $2', [stopId, tripId]);
       const { rows } = await tx.query('SELECT id FROM stops WHERE trip_id = $1 ORDER BY position ASC', [tripId]);
       for (let i = 0; i < rows.length; i++) {
@@ -471,7 +527,7 @@ export class TripRepository {
       await this._syncTripEndpoints(tx, tripId);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'stop.deleted',
         detail: 'Removed a stop from the route'
@@ -484,6 +540,7 @@ export class TripRepository {
     const expenseId = `exp_${randomUUID().slice(0, 12)}`;
 
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query(
         `INSERT INTO expenses (id, trip_id, title, amount_minor, original_amount_minor, original_currency, exchange_rate, category, expense_date, paid_by, split_type, is_fixed_cost, admin_override, stop_id, venue_name, sections_json, notes, created_by, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)`,
@@ -497,17 +554,11 @@ export class TripRepository {
         ]
       );
 
-      for (const sp of splits) {
-        await tx.query(
-          `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override)
-           VALUES ($1, $2, $3, $4)`,
-          [expenseId, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0]
-        );
-      }
+      await this._insertSplitsBatch(tx, expenseId, splits);
 
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'expense.added',
         detail: `Logged "${expenseInput.title}"`
@@ -520,6 +571,7 @@ export class TripRepository {
   async updateExpense({ tripId, expenseId, expenseInput, splits, actorName, expectedVersion }) {
     const now = new Date().toISOString();
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query(
         `UPDATE expenses
          SET title = $1, amount_minor = $2, original_amount_minor = $3, original_currency = $4,
@@ -537,16 +589,10 @@ export class TripRepository {
         ]
       );
       await tx.query('DELETE FROM expense_splits WHERE expense_id = $1', [expenseId]);
-      for (const sp of splits) {
-        await tx.query(
-          `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override)
-           VALUES ($1, $2, $3, $4)`,
-          [expenseId, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0]
-        );
-      }
+      await this._insertSplitsBatch(tx, expenseId, splits);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'expense.updated',
         detail: `Updated "${expenseInput.title}"`
@@ -556,10 +602,11 @@ export class TripRepository {
 
   async deleteExpense({ tripId, expenseId, expectedVersion, actorName }) {
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('DELETE FROM expenses WHERE id = $1 AND trip_id = $2', [expenseId, tripId]);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: 'expense.deleted',
         detail: 'Removed an expense entry'
@@ -578,10 +625,11 @@ export class TripRepository {
     const now = new Date().toISOString();
     const closedAt = status === TRIP_STATUS.CLOSED ? now : null;
     await this.db.withTransaction(async (tx) => {
+      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('UPDATE trips SET status = $1, closed_at = $2 WHERE id = $3', [status, closedAt, tripId]);
       await this._bumpVersionAndLog(tx, {
         tripId,
-        expectedVersion,
+        alreadyChecked: true,
         actorName,
         action: status === TRIP_STATUS.CLOSED ? 'trip.closed' : 'trip.reopened',
         detail: status === TRIP_STATUS.CLOSED ? 'Closed trip and finalized settlement plan' : 'Reopened trip for edits'

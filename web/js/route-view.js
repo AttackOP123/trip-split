@@ -114,7 +114,7 @@ function openStopModal({ mode, stop = null, insertAt = null, stopsCount = 0, onS
     TRAVEL_MODE_LIST.map((m) => el('option', { value: m.id, selected: stop?.travelModeToNext === m.id }, m.label))
   );
   const notesInput = el('textarea', { id: 'modal-stop-notes', maxlength: 600, placeholder: 'Stay check-in, dining spots, meetup notes...' }, stop?.notes || '');
-  const errorBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errorBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
 
   let positionSelect = null;
   if (mode === 'add') {
@@ -210,9 +210,18 @@ export function renderRouteView(container, handlers) {
     timelineItems.push(
       el('article', {
         className: `stop-card ${stop.id === state.selectedStopId ? 'is-selected' : ''}`,
+        tabindex: '0',
+        'aria-label': `Select stop ${idx + 1}: ${stop.name}`,
         onClick: () => {
           state.selectedStopId = stop.id;
           renderRouteView(container, handlers);
+        },
+        onKeydown: (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            state.selectedStopId = stop.id;
+            renderRouteView(container, handlers);
+          }
         }
       },
         el('div', { className: 'stop-head' },

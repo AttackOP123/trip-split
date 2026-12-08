@@ -7,7 +7,7 @@ import { MEMBER_ROLES, MEMBER_STATUS, TRIP_STATUS } from '/shared/constants.js';
 import { formatJoinCode, normalizeJoinCode } from '/shared/validation.js';
 import { api, ApiError } from './api-client.js';
 import { avatarBadge, closeModal, copyToClipboard, el, formatMoney, mount, showToast } from './dom.js';
-import { applyTheme, clearAuthToken, getAuthToken, getPreferredTheme, state } from './store.js';
+import { applyTheme, clearAuthToken, getAuthToken, getPreferredTheme, saveAuthToken, state } from './store.js';
 import { openAuthModal, openProfileModal, renderAuthLandingCard } from './auth-view.js';
 import { openCreateTripModal, openEditTripModal, openJoinModal, renderTripsDirectory } from './lobby-view.js';
 import { renderRouteView } from './route-view.js';
@@ -18,6 +18,9 @@ import { renderSettlementView } from './settlement-view.js';
 import { createWorkspaceHandlers } from './trip-handlers.js';
 
 let pollTimer = null;
+let pollDelayMs = 8000;
+const BASE_POLL_MS = 8000;
+const MAX_POLL_MS = 60000;
 
 function getTripCodeFromUrl() {
   const url = new URL(window.location.href);
@@ -154,26 +157,15 @@ function renderKpis(snap) {
 
 function renderSessionBar(snap) {
   const sessionBanner = document.getElementById('session-banner');
-  if (snap.viewer) {
-    mount(
-      sessionBanner,
-      el('span', { className: 'small' },
-        el('span', { className: 'muted', textContent: 'Signed in as ' }),
-        el('strong', { textContent: snap.viewer.displayName || snap.viewer.name }),
-        el('span', { className: 'pill pill-primary', style: 'margin-left:0.4rem;', textContent: snap.viewer.role === 'admin' ? 'Admin' : 'Member' }),
-        snap.viewer.status === MEMBER_STATUS.LEFT ? el('span', { className: 'pill pill-warning', style: 'margin-left:0.35rem;', textContent: 'Left (Read-only)' }) : null
-      )
-    );
-  } else {
-    const canJoin = snap.trip.status === TRIP_STATUS.ACTIVE && snap.trip.inviteEnabled !== false;
-    mount(
-      sessionBanner,
-      el('span', { className: 'small muted', textContent: canJoin ? 'Guest view (read-only).' : 'Guest view (invites paused or trip closed).' }),
-      canJoin
-        ? el('button', { type: 'button', className: 'btn btn-primary btn-sm', onClick: () => openJoinModal(snap.trip, applySnapshot), textContent: 'Join Trip' })
-        : null
-    );
-  }
+  mount(
+    sessionBanner,
+    el('span', { className: 'small' },
+      el('span', { className: 'muted', textContent: 'Signed in as ' }),
+      el('strong', { textContent: snap.viewer.displayName || snap.viewer.name }),
+      el('span', { className: 'pill pill-primary', style: 'margin-left:0.4rem;', textContent: snap.viewer.role === 'admin' ? 'Admin' : 'Member' }),
+      snap.viewer.status === MEMBER_STATUS.LEFT ? el('span', { className: 'pill pill-warning', style: 'margin-left:0.35rem;', textContent: 'Left (Read-only)' }) : null
+    )
+  );
 }
 
 function updateTabBadges(snap) {
@@ -342,23 +334,75 @@ async function loadTrip(code, { updateHistory = true } = {}) {
   }
 }
 
-function startLivePolling() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
-    if (!state.activeCode || document.hidden) return;
+function stopLivePolling() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function scheduleNextPoll() {
+  stopLivePolling();
+  if (!state.activeCode) return;
+  pollTimer = setTimeout(async () => {
+    if (!state.activeCode) return;
+    if (document.hidden) {
+      scheduleNextPoll();
+      return;
+    }
     try {
       const res = await api.getTrip(state.activeCode, { useEtag: true });
+      pollDelayMs = BASE_POLL_MS;
       if (!res.notModified && res.data) {
         applySnapshot(res.data, res.etag, { preserveActiveForm: true });
       }
-    } catch {
-      // Quiet on transient polling drops.
+      scheduleNextPoll();
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        stopLivePolling();
+        if (err.status === 404) {
+          showToast('Trip invite code changed or trip is unavailable. Returning to My Trips.', 'error');
+          await showLobby();
+        }
+        return;
+      }
+      pollDelayMs = Math.min(MAX_POLL_MS, pollDelayMs * 2);
+      scheduleNextPoll();
     }
-  }, 8000);
+  }, pollDelayMs);
+}
+
+function startLivePolling() {
+  pollDelayMs = BASE_POLL_MS;
+  scheduleNextPoll();
+}
+
+async function enterDemoTrip(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.enterDemo();
+    if (res.data.authToken) {
+      saveAuthToken(res.data.authToken);
+      state.user = res.data.user;
+      renderAuthHeader();
+    }
+    const snap = res.data.snapshot;
+    state.selectedStopId = null;
+    state.plannerFilter = 'all';
+    state.activeTab = 'route';
+    setUrlTripCode(snap.trip.joinCode);
+    applySnapshot(snap, res.etag);
+    startLivePolling();
+    showToast('Loaded pre-filled Rajasthan Roadtrip demo!');
+  } catch (err) {
+    showToast(err.message || 'Could not launch demo trip.', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function showLobby() {
-  if (pollTimer) clearInterval(pollTimer);
+  stopLivePolling();
   state.activeCode = null;
   state.snapshot = null;
   state.etag = null;
@@ -460,6 +504,9 @@ function wireEvents() {
     e.preventDefault();
     await handleJoinCodeSubmit(document.getElementById('guest-join-code-input'));
   });
+
+  document.getElementById('guest-demo-trip-btn').addEventListener('click', (e) => enterDemoTrip(e.currentTarget));
+  document.getElementById('dash-demo-trip-btn').addEventListener('click', (e) => enterDemoTrip(e.currentTarget));
 
   document.getElementById('trip-code-badge').addEventListener('click', () => {
     if (!state.snapshot) return;

@@ -42,7 +42,7 @@ function openMarkPaidModal(transfer, fromMember, toMember, trip, onConfirm) {
     el('option', { value: 'other' }, 'Other')
   );
   const noteInput = el('input', { id: 'pay-note', type: 'text', maxlength: 160, placeholder: 'Optional reference or note' });
-  const errBox = el('div', { className: 'field-error field-full', hidden: true });
+  const errBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Confirm Payment' });
 
   openModal(`Record Settlement: ${fromMember?.displayName || fromMember?.name} → ${toMember?.displayName || toMember?.name}`, el('form', {

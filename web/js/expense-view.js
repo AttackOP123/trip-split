@@ -131,7 +131,7 @@ function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, init
   const quickBar = el('div', { className: 'quick-select-bar' });
   const participantsContainer = el('div', { className: 'participant-grid' });
   const previewBox = el('div', { className: 'card-inset mt-sm small', 'aria-live': 'polite' });
-  const formErrorBox = el('div', { className: 'field-error field-full', hidden: true });
+  const formErrorBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
   const submitBtn = el('button', {
     type: 'submit', className: 'btn btn-primary', disabled: !canEdit,
     textContent: isEditing ? 'Save Changes' : (canEdit ? 'Save Expense' : (viewer?.status === MEMBER_STATUS.LEFT ? 'Read-Only (You Left Trip)' : 'Join Trip to Log Expenses'))

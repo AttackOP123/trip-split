@@ -58,7 +58,7 @@ for (const file of files) {
     errors.push(`${file.rel}: ${lines.length} lines exceeds modular limit (${MAX_LINES_PER_FILE}).`);
   }
 
-  if (file.rel !== 'scripts/check-quality.js') {
+  if (file.rel.replace(/\\/g, '/') !== 'scripts/check-quality.js') {
     for (const rule of FORBIDDEN_PATTERNS) {
       if (rule.regex.test(content)) {
         errors.push(`${file.rel}: ${rule.reason}`);
