@@ -70,59 +70,41 @@ function buildPgPoolConfig(pgUrl) {
  * @param {string} pgUrl
  * @returns {object}
  */
+async function runPgTx(getPool, isolationSql, fn) {
+  const pool = await getPool();
+  const client = await pool.connect();
+  try {
+    await client.query(isolationSql);
+    const result = await fn({ query: (sql, params = []) => client.query(sql, params) });
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export function createPostgresAdapter(pgUrl) {
   let poolPromise = null;
   const getPool = async () => {
     if (!poolPromise) {
       poolPromise = import('pg').then(({ default: pgMod }) => {
         const pool = new pgMod.Pool(buildPgPoolConfig(pgUrl));
-        pool.on('error', (err) => {
-          console.error('PostgreSQL pool background error:', err?.message || err);
-        });
+        pool.on('error', (err) => console.error('PostgreSQL pool background error:', err?.message || err));
         return pool;
       });
     }
     return poolPromise;
   };
 
-  const runTx = async (isolationSql, fn) => {
-    const pool = await getPool();
-    const client = await pool.connect();
-    try {
-      await client.query(isolationSql);
-      const result = await fn({ query: (sql, params = []) => client.query(sql, params) });
-      await client.query('COMMIT');
-      return result;
-    } catch (err) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Ignore secondary rollback failures after primary error
-      }
-      throw err;
-    } finally {
-      client.release();
-    }
-  };
-
   return {
     kind: 'postgres',
-    async query(sql, params = []) {
-      const pool = await getPool();
-      return pool.query(sql, params);
-    },
-    withTransaction(fn) {
-      return runTx('BEGIN', fn);
-    },
-    withReadTransaction(fn) {
-      return runTx('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', fn);
-    },
-    async close() {
-      if (poolPromise) {
-        const pool = await poolPromise;
-        await pool.end();
-      }
-    }
+    async query(sql, params = []) { return (await getPool()).query(sql, params); },
+    withTransaction(fn) { return runPgTx(getPool, 'BEGIN', fn); },
+    withReadTransaction(fn) { return runPgTx(getPool, 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', fn); },
+    async close() { if (poolPromise) await (await poolPromise).end(); }
   };
 }
 

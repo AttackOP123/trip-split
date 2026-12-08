@@ -1,17 +1,20 @@
 /**
  * Zero-dependency code quality, syntax, and static security hygiene linter (`npm run lint`).
- * Checks all JS/MJS modules for syntax validity, forbidden XSS sinks, dynamic code execution,
- * hardcoded credential patterns, and excessive file bloat.
+ * Enforces modular file/function size caps, unused-import hygiene, forbidden XSS/secret patterns,
+ * and TODO/FIXME/console.log rules across all JS/MJS modules.
  */
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findUnusedImports, scanJavaScript } from './quality-ast.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SCAN_DIRS = ['src', 'web', 'netlify', 'scripts', 'test'];
-const MAX_LINES_PER_FILE = 650;
+const MAX_LINES_PER_FILE = 400;
+const MAX_LINES_PER_FUNCTION = 60;
+const CONSOLE_LOG_EXEMPT_PREFIXES = ['src/server/index.js', 'scripts/', 'test/'];
 
 const FORBIDDEN_PATTERNS = [
   { regex: /\.innerHTML\s*=/, reason: 'Direct innerHTML assignment is forbidden (XSS hazard); use DOM helpers.' },
@@ -32,20 +35,13 @@ function collectFiles(dir, out = []) {
   }
   for (const name of entries) {
     const abs = join(full, name);
-    const st = statSync(abs);
-    if (st.isDirectory()) {
-      collectFiles(join(dir, name), out);
-    } else if (['.js', '.mjs'].includes(extname(name))) {
-      out.push({ rel: join(dir, name), abs });
-    }
+    if (statSync(abs).isDirectory()) collectFiles(join(dir, name), out);
+    else if (['.js', '.mjs'].includes(extname(name))) out.push({ rel: join(dir, name).replace(/\\/g, '/'), abs });
   }
   return out;
 }
 
-const files = SCAN_DIRS.flatMap((d) => collectFiles(d));
-const errors = [];
-
-for (const file of files) {
+function lintFile(file, errors) {
   try {
     execFileSync(process.execPath, ['--check', file.abs], { stdio: 'pipe' });
   } catch (err) {
@@ -53,19 +49,42 @@ for (const file of files) {
   }
 
   const content = readFileSync(file.abs, 'utf8');
-  const lines = content.split('\n');
-  if (lines.length > MAX_LINES_PER_FILE) {
-    errors.push(`${file.rel}: ${lines.length} lines exceeds modular limit (${MAX_LINES_PER_FILE}).`);
+  const lineCount = content.split('\n').length;
+  if (lineCount > MAX_LINES_PER_FILE) {
+    errors.push(`${file.rel}: ${lineCount} lines exceeds modular limit (${MAX_LINES_PER_FILE}).`);
   }
 
-  if (file.rel.replace(/\\/g, '/') !== 'scripts/check-quality.js') {
+  if (file.rel !== 'scripts/check-quality.js') {
     for (const rule of FORBIDDEN_PATTERNS) {
-      if (rule.regex.test(content)) {
-        errors.push(`${file.rel}: ${rule.reason}`);
-      }
+      if (rule.regex.test(content)) errors.push(`${file.rel}: ${rule.reason}`);
+    }
+  }
+
+  const scanned = scanJavaScript(content);
+  for (const fn of scanned.functions) {
+    if (fn.lines > MAX_LINES_PER_FUNCTION) {
+      errors.push(`${file.rel}:${fn.startLine}: Function ${fn.name}() is ${fn.lines} lines (limit ${MAX_LINES_PER_FUNCTION}).`);
+    }
+  }
+
+  for (const unused of findUnusedImports(scanned.codeOnly)) {
+    errors.push(`${file.rel}: Unused import "${unused}".`);
+  }
+
+  if (file.rel !== 'scripts/check-quality.js' && file.rel !== 'scripts/quality-ast.js') {
+    if (scanned.comments.some((c) => /\b(?:TODO|FIXME)\b/.test(c))) {
+      errors.push(`${file.rel}: Contains unresolved TODO/FIXME comment.`);
+    }
+    const consoleExempt = CONSOLE_LOG_EXEMPT_PREFIXES.some((p) => file.rel.startsWith(p));
+    if (!consoleExempt && /\bconsole\.log\s*\(/.test(scanned.codeOnly)) {
+      errors.push(`${file.rel}: console.log() is forbidden outside server entry, scripts/, and test/.`);
     }
   }
 }
+
+const files = SCAN_DIRS.flatMap((d) => collectFiles(d));
+const errors = [];
+for (const file of files) lintFile(file, errors);
 
 if (errors.length > 0) {
   console.error('Quality check failed:\n' + errors.map((e) => ` - ${e}`).join('\n'));

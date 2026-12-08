@@ -75,6 +75,27 @@ export async function resequenceStops(tx, tripId, orderedIds, now, fillMissingMo
  * @param {object} params
  * @returns {Promise<string>}
  */
+async function shiftStopsForInsertion(tx, tripId, stopInput, now) {
+  const { rows } = await tx.query(
+    'SELECT id, position, travel_mode_to_next FROM stops WHERE trip_id = $1 ORDER BY position ASC',
+    [tripId]
+  );
+  const insertPos = stopInput.insertAt !== null && stopInput.insertAt >= 0 && stopInput.insertAt <= rows.length
+    ? stopInput.insertAt
+    : rows.length;
+
+  if (insertPos < rows.length) {
+    await tx.query('UPDATE stops SET position = position + 1, updated_at = $1 WHERE trip_id = $2 AND position >= $3', [now, tripId, insertPos]);
+  }
+  let modeToNext = stopInput.travelModeToNext || '';
+  if (insertPos === rows.length && rows.length > 0 && !rows[rows.length - 1].travel_mode_to_next) {
+    await tx.query('UPDATE stops SET travel_mode_to_next = $1, updated_at = $2 WHERE id = $3 AND trip_id = $4', [DEFAULT_TRAVEL_MODE, now, rows[rows.length - 1].id, tripId]);
+  } else if (insertPos < rows.length && !modeToNext) {
+    modeToNext = DEFAULT_TRAVEL_MODE;
+  }
+  return { insertPos, modeToNext };
+}
+
 export async function insertStopRecord(db, { tripId, stopInput, createdBy, actorName, expectedVersion }) {
   const stopId = newId('stop');
   let insertPos = 0;
@@ -89,43 +110,16 @@ export async function insertStopRecord(db, { tripId, stopInput, createdBy, actor
       detail: () => `Added stop "${stopInput.name}" at position ${insertPos + 1}`
     },
     async (tx, { now }) => {
-      const { rows } = await tx.query(
-        'SELECT id, position, travel_mode_to_next FROM stops WHERE trip_id = $1 ORDER BY position ASC',
-        [tripId]
-      );
-      insertPos = stopInput.insertAt !== null && stopInput.insertAt >= 0 && stopInput.insertAt <= rows.length
-        ? stopInput.insertAt
-        : rows.length;
-
-      if (insertPos < rows.length) {
-        await tx.query(
-          'UPDATE stops SET position = position + 1, updated_at = $1 WHERE trip_id = $2 AND position >= $3',
-          [now, tripId, insertPos]
-        );
-      }
-
-      let modeToNext = stopInput.travelModeToNext || '';
-      if (insertPos === rows.length && rows.length > 0 && !rows[rows.length - 1].travel_mode_to_next) {
-        await tx.query(
-          'UPDATE stops SET travel_mode_to_next = $1, updated_at = $2 WHERE id = $3 AND trip_id = $4',
-          [DEFAULT_TRAVEL_MODE, now, rows[rows.length - 1].id, tripId]
-        );
-      } else if (insertPos < rows.length && !modeToNext) {
-        modeToNext = DEFAULT_TRAVEL_MODE;
-      }
-
+      const slot = await shiftStopsForInsertion(tx, tripId, stopInput, now);
+      insertPos = slot.insertPos;
       await tx.query(
         `INSERT INTO stops (id, trip_id, position, name, arrival_at, departure_at, duration_hours, notes, travel_mode_to_next, created_by, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
-        [
-          stopId, tripId, insertPos, stopInput.name, stopInput.arrivalAt, stopInput.departureAt,
-          stopInput.durationHours, stopInput.notes, modeToNext, createdBy, now
-        ]
+        [stopId, tripId, insertPos, stopInput.name, stopInput.arrivalAt, stopInput.departureAt, stopInput.durationHours, stopInput.notes, slot.modeToNext, createdBy, now]
       );
       await syncTripEndpoints(tx, tripId);
     }
   );
-
   return stopId;
 }
 

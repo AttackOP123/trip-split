@@ -32,8 +32,56 @@ function computeWeakEtag(stat, buf) {
   return `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}-${hash}"`;
 }
 
+function resolveStaticFile(reqUrl, rootWeb, rootShared) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(reqUrl, 'http://localhost').pathname);
+  } catch {
+    return { error: { status: 400, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Bad request' } };
+  }
+
+  let baseDir = rootWeb;
+  let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  if (pathname.startsWith('/shared/')) {
+    baseDir = rootShared;
+    relPath = pathname.slice('/shared/'.length);
+  } else if (pathname.startsWith('/trip/')) {
+    relPath = 'index.html';
+  }
+
+  const resolved = resolve(baseDir, normalize(relPath));
+  if (!resolved.startsWith(baseDir + sep) && resolved !== baseDir) {
+    return { error: { status: 403, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Forbidden' } };
+  }
+  return { resolved };
+}
+
+function readAndBuildAssetResponse(resolved, method, ifNoneMatch) {
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    return { status: 404, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Not found' };
+  }
+  if (stat.isDirectory()) return { status: 403, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Forbidden' };
+
+  const buf = readFileSync(resolved);
+  const etag = computeWeakEtag(stat, buf);
+  const ext = extname(resolved).toLowerCase();
+  const headers = {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    ETag: etag,
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    ...STATIC_SECURITY_HEADERS
+  };
+  if (ifNoneMatch && ifNoneMatch === etag) return { status: 304, headers, body: null };
+  return { status: 200, headers, body: method === 'HEAD' ? null : buf };
+}
+
 /**
  * Resolves a request pathname to a safe file inside `webDir` or `sharedDir`.
+ * @param {{ webDir: string, sharedDir: string }} dirs
+ * @returns {(reqUrl: string, method: string, ifNoneMatch?: string) => { status: number, headers: object, body: Buffer|string|null }}
  */
 export function createStaticHandler({ webDir, sharedDir }) {
   const rootWeb = resolve(webDir);
@@ -43,58 +91,8 @@ export function createStaticHandler({ webDir, sharedDir }) {
     if (method !== 'GET' && method !== 'HEAD') {
       return { status: 405, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Method not allowed' };
     }
-
-    let pathname;
-    try {
-      pathname = decodeURIComponent(new URL(reqUrl, 'http://localhost').pathname);
-    } catch {
-      return { status: 400, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Bad request' };
-    }
-    let baseDir = rootWeb;
-    let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-
-    if (pathname.startsWith('/shared/')) {
-      baseDir = rootShared;
-      relPath = pathname.slice('/shared/'.length);
-    } else if (pathname.startsWith('/trip/')) {
-      relPath = 'index.html';
-    }
-
-    const resolved = resolve(baseDir, normalize(relPath));
-    if (!resolved.startsWith(baseDir + sep) && resolved !== baseDir) {
-      return { status: 403, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Forbidden' };
-    }
-
-    let stat;
-    try {
-      stat = statSync(resolved);
-    } catch {
-      return { status: 404, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Not found' };
-    }
-
-    if (stat.isDirectory()) {
-      return { status: 403, headers: { ...STATIC_SECURITY_HEADERS }, body: 'Forbidden' };
-    }
-
-    const buf = readFileSync(resolved);
-    const etag = computeWeakEtag(stat, buf);
-    const ext = extname(resolved).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const headers = {
-      'Content-Type': contentType,
-      ETag: etag,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
-      ...STATIC_SECURITY_HEADERS
-    };
-
-    if (ifNoneMatch && ifNoneMatch === etag) {
-      return { status: 304, headers, body: null };
-    }
-
-    return {
-      status: 200,
-      headers,
-      body: method === 'HEAD' ? null : buf
-    };
+    const target = resolveStaticFile(reqUrl, rootWeb, rootShared);
+    if (target.error) return target.error;
+    return readAndBuildAssetResponse(target.resolved, method, ifNoneMatch);
   };
 }

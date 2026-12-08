@@ -7,144 +7,102 @@ import { api } from './api-client.js';
 import { showToast } from './dom.js';
 import { state } from './store.js';
 
-export function createWorkspaceHandlers({ applySnapshot, handleMutationError, renderActiveTab, setUrlTripCode }) {
+function createStopHandlers(applySnapshot, handleMutationError) {
+  const ver = () => state.snapshot.trip.version;
+  async function runGuarded(action, message) {
+    try { const res = await action(); applySnapshot(res); showToast(message); } catch (err) { await handleMutationError(err); }
+  }
+
   return {
     async onAddStop(payload) {
-      const res = await api.addStop(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.addStop(state.activeCode, { ...payload, expectedVersion: ver() }));
       showToast(`Stop "${payload.name}" added.`);
     },
     async onUpdateStop(stopId, payload) {
-      const res = await api.updateStop(state.activeCode, stopId, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.updateStop(state.activeCode, stopId, { ...payload, expectedVersion: ver() }));
       showToast('Stop updated.');
     },
-    async onChangeLegMode(stopId, travelModeToNext) {
-      try {
-        const res = await api.updateStop(state.activeCode, stopId, { travelModeToNext, expectedVersion: state.snapshot.trip.version });
-        applySnapshot(res);
-        showToast('Travel mode updated.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
+    onChangeLegMode: (stopId, travelModeToNext) => runGuarded(() => api.updateStop(state.activeCode, stopId, { travelModeToNext, expectedVersion: ver() }), 'Travel mode updated.'),
+    onDeleteStop: (stopId) => runGuarded(() => api.deleteStop(state.activeCode, stopId, ver()), 'Stop removed.'),
     async onMoveStop(fromIdx, toIdx) {
       const stops = [...state.snapshot.stops];
       if (toIdx < 0 || toIdx >= stops.length) return;
       const [moved] = stops.splice(fromIdx, 1);
       stops.splice(toIdx, 0, moved);
-      try {
-        const res = await api.reorderStops(state.activeCode, stops.map((s) => s.id), state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast('Route order updated.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
-    async onDeleteStop(stopId) {
-      try {
-        const res = await api.deleteStop(state.activeCode, stopId, state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast('Stop removed.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
+      await runGuarded(() => api.reorderStops(state.activeCode, stops.map((s) => s.id), ver()), 'Route order updated.');
     },
     async onRefreshAiInsights() {
       try {
         const res = await api.getTrip(state.activeCode, { allowAi: true });
-        if (res.data) {
-          applySnapshot(res.data, res.etag);
-          showToast('Stop tips refreshed.');
-        }
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    },
+        if (res.data) { applySnapshot(res.data, res.etag); showToast('Stop tips refreshed.'); }
+      } catch (err) { showToast(err.message, 'error'); }
+    }
+  };
+}
+
+function createExpenseAndPlannerHandlers(applySnapshot, handleMutationError, renderActiveTab) {
+  const ver = () => state.snapshot.trip.version;
+  async function runGuarded(action, message) {
+    try { const res = await action(); applySnapshot(res); showToast(message); } catch (err) { await handleMutationError(err); }
+  }
+
+  return {
     async onAddExpense(payload) {
-      const res = await api.addExpense(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.addExpense(state.activeCode, { ...payload, expectedVersion: ver() }));
       showToast(`Expense "${payload.title}" saved.`);
     },
     async onEditExpense(expenseId, payload) {
-      const res = await api.updateExpense(state.activeCode, expenseId, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.updateExpense(state.activeCode, expenseId, { ...payload, expectedVersion: ver() }));
       showToast(`Expense "${payload.title}" updated.`);
     },
-    async onDeleteExpense(expenseId) {
-      try {
-        const res = await api.deleteExpense(state.activeCode, expenseId, state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast('Expense deleted.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
+    onDeleteExpense: (expenseId) => runGuarded(() => api.deleteExpense(state.activeCode, expenseId, ver()), 'Expense deleted.'),
     async onAddPlannerItem(payload) {
-      const res = await api.addPlannerItem(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.addPlannerItem(state.activeCode, { ...payload, expectedVersion: ver() }));
       showToast(`Added "${payload.title}" to plan.`);
     },
-    async onUpdatePlannerItem(itemId, patch) {
-      try {
-        const res = await api.updatePlannerItem(state.activeCode, itemId, { ...patch, expectedVersion: state.snapshot.trip.version });
-        applySnapshot(res);
-        showToast('Plan item updated.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
-    async onDeletePlannerItem(itemId) {
-      try {
-        const res = await api.deletePlannerItem(state.activeCode, itemId, state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast('Plan item removed.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
-    onConvertPlannerToExpense(draft) {
-      state.expenseDraft = draft;
-      state.activeTab = 'expenses';
-      renderActiveTab();
-    },
+    onUpdatePlannerItem: (itemId, patch) => runGuarded(() => api.updatePlannerItem(state.activeCode, itemId, { ...patch, expectedVersion: ver() }), 'Plan item updated.'),
+    onDeletePlannerItem: (itemId) => runGuarded(() => api.deletePlannerItem(state.activeCode, itemId, ver()), 'Plan item removed.'),
+    onConvertPlannerToExpense(draft) { state.expenseDraft = draft; state.activeTab = 'expenses'; renderActiveTab(); }
+  };
+}
+
+function createMemberAndSettlementHandlers(applySnapshot, handleMutationError, setUrlTripCode) {
+  const ver = () => state.snapshot.trip.version;
+  async function runGuarded(action, message) {
+    try { const res = await action(); applySnapshot(res); showToast(message); } catch (err) { await handleMutationError(err); }
+  }
+
+  return {
     async onUpdateMember(memberId, patch) {
-      const res = await api.updateMember(state.activeCode, memberId, { ...patch, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.updateMember(state.activeCode, memberId, { ...patch, expectedVersion: ver() }));
       showToast('Member updated.');
     },
-    async onToggleInvite(inviteEnabled) {
-      try {
-        const res = await api.toggleInvite(state.activeCode, inviteEnabled, state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast(inviteEnabled ? 'Invites resumed.' : 'Invites paused.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    },
+    onToggleInvite: (inviteEnabled) => runGuarded(() => api.toggleInvite(state.activeCode, inviteEnabled, ver()), inviteEnabled ? 'Invites resumed.' : 'Invites paused.'),
     async onRegenerateCode() {
       try {
-        const res = await api.regenerateCode(state.activeCode, state.snapshot.trip.version);
+        const res = await api.regenerateCode(state.activeCode, ver());
         setUrlTripCode(res.trip.joinCode);
         applySnapshot(res);
         showToast(`New join code: ${formatJoinCode(res.trip.joinCode)}`);
-      } catch (err) {
-        await handleMutationError(err);
-      }
+      } catch (err) { await handleMutationError(err); }
     },
     async onRecordSettlement(payload) {
-      const res = await api.recordSettlement(state.activeCode, { ...payload, expectedVersion: state.snapshot.trip.version });
-      applySnapshot(res);
+      applySnapshot(await api.recordSettlement(state.activeCode, { ...payload, expectedVersion: ver() }));
       showToast('Settlement payment recorded!');
     },
-    async onDeleteSettlement(paymentId) {
-      try {
-        const res = await api.deleteSettlement(state.activeCode, paymentId, state.snapshot.trip.version);
-        applySnapshot(res);
-        showToast('Settlement payment reverted.');
-      } catch (err) {
-        await handleMutationError(err);
-      }
-    }
+    onDeleteSettlement: (paymentId) => runGuarded(() => api.deleteSettlement(state.activeCode, paymentId, ver()), 'Settlement payment reverted.')
+  };
+}
+
+/**
+ * Assemble workspace action handlers for all 5 tabs.
+ * @param {object} callbacks
+ * @returns {object}
+ */
+export function createWorkspaceHandlers({ applySnapshot, handleMutationError, renderActiveTab, setUrlTripCode }) {
+  return {
+    ...createStopHandlers(applySnapshot, handleMutationError),
+    ...createExpenseAndPlannerHandlers(applySnapshot, handleMutationError, renderActiveTab),
+    ...createMemberAndSettlementHandlers(applySnapshot, handleMutationError, setUrlTripCode)
   };
 }

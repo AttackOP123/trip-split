@@ -1,11 +1,14 @@
 /**
- * Trip workspace shell chrome helpers: header badges, session banner, tab badges, and active view mounting.
+ * Trip workspace shell chrome helpers: header badges, session banner, URL helpers,
+ * auth slot rendering, tab badges, and active view mounting.
  */
 
 import { MEMBER_ROLES, MEMBER_STATUS, TRIP_STATUS } from '/shared/constants.js';
-import { formatJoinCode } from '/shared/validation.js';
-import { el, mount } from './dom.js';
-import { state } from './store.js';
+import { formatJoinCode, normalizeJoinCode } from '/shared/validation.js';
+import { api } from './api-client.js';
+import { avatarBadge, el, mount, showToast } from './dom.js';
+import { clearAuthToken, state } from './store.js';
+import { openAuthModal, openProfileModal } from './auth-view.js';
 import { renderRouteView } from './route-view.js';
 import { renderPlannerView } from './planner-view.js';
 import { renderExpenseView } from './expense-view.js';
@@ -19,6 +22,64 @@ const TAB_LABELS = {
   members: 'Group',
   settlement: 'Settlement'
 };
+
+/**
+ * Parse a trip join code from `?trip=` or `/trip/CODE`.
+ * @returns {string|null}
+ */
+export function getTripCodeFromUrl() {
+  const url = new URL(window.location.href);
+  const queryCode = url.searchParams.get('trip');
+  if (queryCode) return normalizeJoinCode(queryCode) || queryCode.trim().toUpperCase();
+  const pathMatch = url.pathname.match(/^\/trip\/([A-Za-z0-9_-]+)$/);
+  return pathMatch ? (normalizeJoinCode(pathMatch[1]) || pathMatch[1].toUpperCase()) : null;
+}
+
+/**
+ * Synchronize the browser URL with the active trip code.
+ * @param {string|null} code
+ */
+export function setUrlTripCode(code) {
+  const url = new URL(window.location.href);
+  url.pathname = '/';
+  if (code) url.searchParams.set('trip', code);
+  else url.searchParams.delete('trip');
+  window.history.pushState({}, '', url);
+}
+
+/**
+ * Render Sign In / Register or signed-in user profile + Sign Out buttons in the header.
+ * @param {object} callbacks
+ */
+export function renderAuthHeader({ onAuthSuccess, onReloadActive, onSignedOut }) {
+  const slot = document.getElementById('auth-header-slot');
+  if (!slot) return;
+  if (!state.user) {
+    mount(
+      slot,
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => openAuthModal('login', onAuthSuccess), textContent: 'Sign In' }),
+      el('button', { type: 'button', className: 'btn btn-primary btn-sm', onClick: () => openAuthModal('register', onAuthSuccess), textContent: 'Register' })
+    );
+    return;
+  }
+  mount(
+    slot,
+    el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => openProfileModal(state.user, onReloadActive) }, avatarBadge(state.user.name, 0), el('span', { textContent: state.user.name })),
+    el('button', {
+      type: 'button', className: 'btn btn-ghost btn-sm', textContent: 'Sign Out',
+      onClick: async () => {
+        try { await api.auth.logout(); } catch { /* ignore */ }
+        clearAuthToken();
+        state.user = null;
+        state.pendingJoinCode = null;
+        state.allTrips = [];
+        renderAuthHeader({ onAuthSuccess, onReloadActive, onSignedOut });
+        showToast('Signed out.');
+        await onSignedOut();
+      }
+    })
+  );
+}
 
 /**
  * Render the signed-in viewer's role/status banner inside the active trip workspace.
@@ -70,20 +131,9 @@ export function renderActiveTab(handlers) {
     members: document.getElementById('panel-members'),
     settlement: document.getElementById('panel-settlement')
   };
-  const renderers = {
-    route: renderRouteView,
-    planner: renderPlannerView,
-    expenses: renderExpenseView,
-    members: renderMembersView,
-    settlement: renderSettlementView
-  };
-
-  for (const [key, panel] of Object.entries(panels)) {
-    panel.hidden = key !== state.activeTab;
-  }
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.setAttribute('aria-selected', btn.dataset.tab === state.activeTab ? 'true' : 'false');
-  });
+  const renderers = { route: renderRouteView, planner: renderPlannerView, expenses: renderExpenseView, members: renderMembersView, settlement: renderSettlementView };
+  for (const [key, panel] of Object.entries(panels)) panel.hidden = key !== state.activeTab;
+  document.querySelectorAll('.tab-btn').forEach((btn) => btn.setAttribute('aria-selected', btn.dataset.tab === state.activeTab ? 'true' : 'false'));
   renderers[state.activeTab]?.(panels[state.activeTab], handlers);
 }
 

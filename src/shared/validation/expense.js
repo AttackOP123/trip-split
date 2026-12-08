@@ -121,13 +121,7 @@ function parseBillSections(rawSections, originalCurrency, baseSubtotalMinor) {
   return { sections };
 }
 
-/**
- * Validates an expense payload including multi-currency conversion, tax/tip, payers, and sections.
- * @param {Record<string, unknown>} input
- * @param {string} [baseCurrency='INR']
- * @returns {{ value?: object, error?: string }}
- */
-export function validateExpenseInput(input, baseCurrency = 'INR') {
+function validateExpenseHeader(input, baseCurrency) {
   const title = cleanText(input?.title, 100);
   if (!title || title.length < 2 || !hasReadableChars(title)) {
     return { error: 'Expense title must be at least 2 readable characters.' };
@@ -138,11 +132,23 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
   if (!expenseDate) return { error: 'Valid calendar expense date is required.' };
   const originalCurrency = CURRENCIES[String(input?.originalCurrency || baseCurrency).toUpperCase()]?.code;
   if (!originalCurrency) return { error: 'Unsupported currency selected.' };
+  return { title, category, expenseDate, originalCurrency };
+}
 
-  const amounts = computeTaxAndCurrency(input, originalCurrency, baseCurrency);
+/**
+ * Validates an expense payload including multi-currency conversion, tax/tip, payers, and sections.
+ * @param {Record<string, unknown>} input
+ * @param {string} [baseCurrency='INR']
+ * @returns {{ value?: object, error?: string }}
+ */
+export function validateExpenseInput(input, baseCurrency = 'INR') {
+  const header = validateExpenseHeader(input, baseCurrency);
+  if (header.error) return { error: header.error };
+
+  const amounts = computeTaxAndCurrency(input, header.originalCurrency, baseCurrency);
   if (amounts.error) return { error: amounts.error };
 
-  const payerRes = parsePayersList(input?.payers, originalCurrency, amounts.baseSubtotalMinor, amounts.amountMinor, amounts.originalAmountMinor);
+  const payerRes = parsePayersList(input?.payers, header.originalCurrency, amounts.baseSubtotalMinor, amounts.amountMinor, amounts.originalAmountMinor);
   if (payerRes.error) return { error: payerRes.error };
 
   const paidBy = payerRes.singlePaidBy || cleanText(input?.paidBy, 64);
@@ -151,17 +157,14 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
   const splitType = Object.values(SPLIT_TYPES).includes(input?.splitType) ? input.splitType : SPLIT_TYPES.EQUAL;
   let sections = [];
   if (splitType === SPLIT_TYPES.SECTIONS) {
-    const secRes = parseBillSections(input?.sections, originalCurrency, amounts.baseSubtotalMinor);
+    const secRes = parseBillSections(input?.sections, header.originalCurrency, amounts.baseSubtotalMinor);
     if (secRes.error) return { error: secRes.error };
     sections = secRes.sections;
   }
 
   return {
     value: {
-      title,
-      category,
-      expenseDate,
-      originalCurrency,
+      ...header,
       originalAmountMinor: amounts.originalAmountMinor,
       exchangeRate: amounts.exchangeRate,
       amountMinor: amounts.amountMinor,

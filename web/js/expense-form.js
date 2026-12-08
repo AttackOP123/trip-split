@@ -183,13 +183,16 @@ function renderQuickBar(ctx) {
   mount(quickBar, ...btns);
 }
 
-function createExpenseActions(ctx) {
-  const { trip, members, memberById, viewer, canEdit, isAdmin, controls, splitState, sectionsBuilder, quickBar, participantsContainer, splitMethodBar, previewBox } = ctx;
-  const computeTotal = () => computeBaseAmountMinor({
-    amountValue: controls.amountInput.value, currency: controls.currencySelect.value, baseCurrency: trip.baseCurrency,
+function computeFormTotalMinor(controls, baseCurrency) {
+  return computeBaseAmountMinor({
+    amountValue: controls.amountInput.value, currency: controls.currencySelect.value, baseCurrency,
     exchangeRate: controls.rateInput.value, taxValue: controls.taxInput.value, tipValue: controls.tipInput.value
   });
+}
 
+function createExpenseActions(ctx) {
+  const { trip, members, memberById, viewer, canEdit, isAdmin, controls, splitState, sectionsBuilder, quickBar, participantsContainer, splitMethodBar, previewBox } = ctx;
+  const computeTotal = () => computeFormTotalMinor(controls, trip.baseCurrency);
   const updateSplitPreview = () => {
     previewBox.textContent = buildExpensePreviewText({
       totalMinor: computeTotal(), splitType: splitState.splitType, trip, members, memberById,
@@ -221,17 +224,14 @@ function createExpenseActions(ctx) {
     updateSplitPreview();
   }
 
-  const splitOptions = [
-    { id: SPLIT_TYPES.EQUAL, label: 'Equal (Auto)' },
-    { id: SPLIT_TYPES.SHARES, label: 'Shares (Auto)' },
-    { id: SPLIT_TYPES.EXACT, label: `Exact (${trip.baseCurrency})` },
-    { id: SPLIT_TYPES.SECTIONS, label: 'By Sections' }
-  ];
   function renderSplitMethodBar() {
+    const splitOptions = [
+      { id: SPLIT_TYPES.EQUAL, label: 'Equal (Auto)' }, { id: SPLIT_TYPES.SHARES, label: 'Shares (Auto)' },
+      { id: SPLIT_TYPES.EXACT, label: `Exact (${trip.baseCurrency})` }, { id: SPLIT_TYPES.SECTIONS, label: 'By Sections' }
+    ];
     mount(splitMethodBar, splitOptions.map((opt) => el('button', {
       type: 'button', className: `seg-btn ${splitState.splitType === opt.id ? 'is-active' : ''}`, disabled: !canEdit,
-      onClick: () => { splitState.splitType = opt.id; renderSplitMethodBar(); refreshParticipants({ resetSelection: false }); },
-      textContent: opt.label
+      onClick: () => { splitState.splitType = opt.id; renderSplitMethodBar(); refreshParticipants({ resetSelection: false }); }, textContent: opt.label
     })));
   }
 

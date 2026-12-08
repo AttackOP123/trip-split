@@ -24,74 +24,65 @@ export function isUserActivelyEditingForm() {
   return Boolean(inWorkspace && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
 }
 
+async function runPollTick(pollerState, { onSnapshot, onTripUnavailable, stop, scheduleNext }) {
+  if (!state.activeCode) return;
+  if (document.hidden) { scheduleNext(); return; }
+  try {
+    const res = await api.getTrip(state.activeCode, { useEtag: true });
+    pollerState.delayMs = POLL_INTERVALS.BASE_MS;
+    if (!res.notModified && res.data) onSnapshot(res.data, res.etag, { preserveActiveForm: true });
+    scheduleNext();
+  } catch (err) {
+    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+      stop();
+      if (err.status === 404) await onTripUnavailable();
+      return;
+    }
+    pollerState.delayMs = Math.min(POLL_INTERVALS.MAX_MS, pollerState.delayMs * 2);
+    scheduleNext();
+  }
+}
+
+async function syncTripNow(onSnapshot) {
+  if (!state.activeCode) return;
+  if (state.pendingRemoteUpdate && state.snapshot) {
+    onSnapshot(state.snapshot, state.etag);
+    showToast('Applied latest updates.');
+    return;
+  }
+  try {
+    const res = await api.getTrip(state.activeCode, { useEtag: true });
+    if (res.notModified) showToast('Already up to date.');
+    else if (res.data) {
+      onSnapshot(res.data, res.etag);
+      showToast('Synced latest updates.');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 /**
  * Create an ETag-based live poller for the active trip.
  * @param {object} callbacks
  * @returns {{ start: () => void, stop: () => void, syncNow: () => Promise<void> }}
  */
 export function createPoller({ onSnapshot, onTripUnavailable }) {
-  let pollTimer = null;
-  let pollDelayMs = POLL_INTERVALS.BASE_MS;
+  const pollerState = { timer: null, delayMs: POLL_INTERVALS.BASE_MS };
 
   function stop() {
-    if (pollTimer) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-  }
-
-  async function pollOnce() {
-    if (!state.activeCode) return;
-    if (document.hidden) {
-      scheduleNext();
-      return;
-    }
-    try {
-      const res = await api.getTrip(state.activeCode, { useEtag: true });
-      pollDelayMs = POLL_INTERVALS.BASE_MS;
-      if (!res.notModified && res.data) {
-        onSnapshot(res.data, res.etag, { preserveActiveForm: true });
-      }
-      scheduleNext();
-    } catch (err) {
-      if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
-        stop();
-        if (err.status === 404) await onTripUnavailable();
-        return;
-      }
-      pollDelayMs = Math.min(POLL_INTERVALS.MAX_MS, pollDelayMs * 2);
-      scheduleNext();
-    }
+    if (pollerState.timer) { clearTimeout(pollerState.timer); pollerState.timer = null; }
   }
 
   function scheduleNext() {
     stop();
-    if (state.activeCode) pollTimer = setTimeout(pollOnce, pollDelayMs);
-  }
-
-  function start() {
-    pollDelayMs = POLL_INTERVALS.BASE_MS;
-    scheduleNext();
-  }
-
-  async function syncNow() {
     if (!state.activeCode) return;
-    if (state.pendingRemoteUpdate && state.snapshot) {
-      onSnapshot(state.snapshot, state.etag);
-      showToast('Applied latest updates.');
-      return;
-    }
-    try {
-      const res = await api.getTrip(state.activeCode, { useEtag: true });
-      if (res.notModified) showToast('Already up to date.');
-      else if (res.data) {
-        onSnapshot(res.data, res.etag);
-        showToast('Synced latest updates.');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+    pollerState.timer = setTimeout(() => runPollTick(pollerState, { onSnapshot, onTripUnavailable, stop, scheduleNext }), pollerState.delayMs);
   }
 
-  return { start, stop, syncNow };
+  return {
+    start() { pollerState.delayMs = POLL_INTERVALS.BASE_MS; scheduleNext(); },
+    stop,
+    syncNow: () => syncTripNow(onSnapshot)
+  };
 }
