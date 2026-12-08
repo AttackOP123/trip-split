@@ -327,6 +327,56 @@ export function resolveExpenseSplits({
 }
 
 /**
+ * Distributes a resolved expense's participant shares across multiple payers atomically
+ * so every payer sub-expense sums to its paid amount AND every participant's total share
+ * across sub-expenses equals their exact target share (zero float drift).
+ * @param {Array<{ memberId: string, amountMinor: number, originalAmountMinor?: number }>} payerEntries
+ * @param {Array<{ memberId: string, shareMinor: number, isOverride: number }>} targetSplits
+ * @returns {Array<{ paidBy: string, amountMinor: number, originalAmountMinor: number, splits: Array<{ memberId: string, shareMinor: number, isOverride: number }> }>}
+ */
+export function allocateMultiPayerSplits(payerEntries, targetSplits) {
+  const overrideMap = new Map(targetSplits.map((s) => [s.memberId, s.isOverride ? 1 : 0]));
+  const remaining = new Map(targetSplits.map((s) => [s.memberId, s.shareMinor]));
+  const out = [];
+
+  for (let i = 0; i < payerEntries.length; i++) {
+    const payer = payerEntries[i];
+    const isLast = i === payerEntries.length - 1;
+    let rowSplits;
+    if (isLast) {
+      rowSplits = [...remaining.entries()]
+        .filter(([, share]) => share > 0)
+        .map(([memberId, shareMinor]) => ({
+          memberId,
+          shareMinor,
+          isOverride: overrideMap.get(memberId) || 0
+        }));
+    } else {
+      const activeEntries = [...remaining.entries()]
+        .filter(([, share]) => share > 0)
+        .map(([memberId, share]) => ({ memberId, shares: share }));
+      const allocated = computeWeightedSplits(payer.amountMinor, activeEntries);
+      rowSplits = allocated.map((sp) => {
+        remaining.set(sp.memberId, remaining.get(sp.memberId) - sp.shareMinor);
+        return {
+          memberId: sp.memberId,
+          shareMinor: sp.shareMinor,
+          isOverride: overrideMap.get(sp.memberId) || 0
+        };
+      });
+    }
+
+    out.push({
+      paidBy: payer.memberId,
+      amountMinor: payer.amountMinor,
+      originalAmountMinor: payer.originalAmountMinor ?? payer.amountMinor,
+      splits: rowSplits
+    });
+  }
+  return out;
+}
+
+/**
  * Minimizes settlement transactions using exact-pair elimination (O(N log N)) + greedy min-cash-flow.
  * @param {Array<{ memberId: string, netMinor: number }>} balances
  * @returns {Array<{ fromMemberId: string, toMemberId: string, amountMinor: number }>}

@@ -429,7 +429,7 @@ th { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; colo
   .search-wrap { max-width: none; }
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse), (max-width: 768px) {
   .btn, .seg-btn, input, select { min-height: 44px; }
   .btn-sm { min-height: 44px; padding: 0.35rem 0.72rem; }
 }

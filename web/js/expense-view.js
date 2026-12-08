@@ -34,6 +34,7 @@ import {
   toLocalDateInputValue
 } from './dom.js';
 import { createSectionsBuilder } from './expense-sections.js';
+import { createMultiPayerBuilder } from './expense-payers.js';
 import { buildExpenseLedgerCard } from './expense-ledger.js';
 import { state } from './store.js';
 
@@ -126,7 +127,17 @@ function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, init
   );
   const notesInput = el('input', { id: isEditing ? 'edit-exp-notes' : 'exp-notes', type: 'text', maxlength: 200, value: initial?.notes || '', placeholder: 'Optional receipt note' });
   const fixedCheckbox = el('input', { id: isEditing ? 'edit-exp-fixed' : 'exp-fixed', type: 'checkbox', checked: Boolean(initial?.isFixedCost) });
+  const multiPayerCheckbox = el('input', { id: isEditing ? 'edit-exp-multi' : 'exp-multi', type: 'checkbox', disabled: isEditing || !canEdit });
   const overrideCheckbox = el('input', { id: isEditing ? 'edit-exp-override' : 'exp-override', type: 'checkbox', checked: adminOverride });
+
+  const multiPayerBuilder = createMultiPayerBuilder({
+    members,
+    viewer,
+    getCurrency: () => currencySelect.value,
+    getSubtotalMajor: () => (splitType === SPLIT_TYPES.SECTIONS ? sectionsBuilder.getSubtotalMajorString() : amountInput.value),
+    canEdit,
+    onChange: () => {}
+  });
 
   const quickBar = el('div', { className: 'quick-select-bar' });
   const participantsContainer = el('div', { className: 'participant-grid' });
@@ -435,28 +446,35 @@ function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, init
     venueInput.placeholder = VENUE_PLACEHOLDERS[categorySelect.value] || VENUE_PLACEHOLDERS.other;
   });
   dateInput.addEventListener('change', () => refreshParticipants({ resetSelection: false }));
-  currencySelect.addEventListener('change', () => { syncCurrencyRateVisibility(); updateSplitPreview(); });
+  currencySelect.addEventListener('change', () => {
+    syncCurrencyRateVisibility();
+    if (multiPayerCheckbox.checked) multiPayerBuilder.refresh();
+    updateSplitPreview();
+  });
   rateInput.addEventListener('input', updateSplitPreview);
-  amountInput.addEventListener('input', updateSplitPreview);
+  amountInput.addEventListener('input', () => {
+    if (multiPayerCheckbox.checked) multiPayerBuilder.refresh();
+    updateSplitPreview();
+  });
   taxInput.addEventListener('input', updateSplitPreview);
   tipInput.addEventListener('input', updateSplitPreview);
+  multiPayerCheckbox.addEventListener('change', () => {
+    const multi = multiPayerCheckbox.checked;
+    paidBySelect.disabled = multi;
+    multiPayerBuilder.container.hidden = !multi;
+    if (multi) multiPayerBuilder.refresh();
+  });
   overrideCheckbox.addEventListener('change', () => { adminOverride = overrideCheckbox.checked; refreshParticipants({ resetSelection: false }); });
 
-  const optionalDrawer = el('details', { className: 'optional-drawer field-full', open: isEditing && (initCurrency !== trip.baseCurrency || initial?.isFixedCost || initial?.stopId || initial?.notes) },
-    el('summary', { textContent: 'Optional: Currency, Tax/Tip %, Stop link, Fixed Cost & Override' }),
+  const optionalDrawer = el('details', { className: 'optional-drawer field-full', open: isEditing && (initCurrency !== trip.baseCurrency || initial?.stopId || initial?.notes) },
+    el('summary', { textContent: 'Optional: Currency, Tax/Tip %, Stop link & Notes' }),
     el('div', { className: 'grid-form' },
       el('div', { className: 'field' }, el('label', { for: currencySelect.id, textContent: 'Currency' }), currencySelect),
       rateWrap,
       el('div', { className: 'field' }, el('label', { for: taxInput.id, textContent: 'Tax % (GST/VAT)' }), taxInput),
       el('div', { className: 'field' }, el('label', { for: tipInput.id, textContent: 'Tip / Service %' }), tipInput),
       el('div', { className: 'field' }, el('label', { for: stopSelect.id, textContent: 'Linked Stop' }), stopSelect),
-      el('div', { className: 'field' }, el('label', { for: notesInput.id, textContent: 'Note' }), notesInput),
-      el('div', { className: 'field field-full', style: 'display:flex;gap:1.1rem;flex-wrap:wrap;align-items:center;' },
-        el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, fixedCheckbox, 'Fixed Upfront Cost (Hotel, Tickets)'),
-        isAdmin
-          ? el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, overrideCheckbox, 'Admin Override (allow out-of-window members)')
-          : null
-      )
+      el('div', { className: 'field' }, el('label', { for: notesInput.id, textContent: 'Note' }), notesInput)
     )
   );
 
@@ -479,6 +497,7 @@ function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, init
         category: categorySelect.value,
         expenseDate: dateInput.value,
         paidBy: paidBySelect.value,
+        payers: !isEditing && multiPayerCheckbox.checked ? multiPayerBuilder.serializePayers() : [],
         stopId: stopSelect.value || null,
         notes: notesInput.value,
         splitType,
@@ -514,6 +533,16 @@ function buildExpenseForm({ trip, members, stops, viewer, canEdit, isAdmin, init
     el('div', { className: 'field' }, el('label', { for: amountInput.id, textContent: 'Subtotal Amount' }), amountInput),
     el('div', { className: 'field' }, el('label', { for: dateInput.id, textContent: 'Date' }), dateInput),
     el('div', { className: 'field' }, el('label', { for: paidBySelect.id, textContent: 'Paid By' }), paidBySelect),
+    el('div', { className: 'field field-full', style: 'display:flex;gap:1.1rem;flex-wrap:wrap;align-items:center;' },
+      el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, fixedCheckbox, 'Fixed Upfront Cost (Hotel, Tickets)'),
+      !isEditing
+        ? el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, multiPayerCheckbox, 'Multiple Payers')
+        : null,
+      isAdmin
+        ? el('label', { style: 'display:inline-flex;align-items:center;gap:0.4rem;margin:0;' }, overrideCheckbox, 'Admin Override')
+        : null
+    ),
+    el('div', { className: 'field field-full' }, multiPayerBuilder.container),
     el('div', { className: 'field field-full' }, el('label', { textContent: 'Split Method' }), splitMethodBar),
     optionalDrawer,
     el('div', { className: 'field field-full' },

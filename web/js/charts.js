@@ -62,9 +62,18 @@ export function renderCategoryChart(categories, totalMinor, currency) {
     )
   );
 
+  const srCatTable = el('table', { className: 'sr-only' },
+    el('caption', { textContent: 'Category spending breakdown' }),
+    el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Category' }), el('th', { scope: 'col', textContent: 'Amount' }), el('th', { scope: 'col', textContent: 'Share' }))),
+    el('tbody', {}, active.map((cat) =>
+      el('tr', {}, el('td', { textContent: cat.label }), el('td', { textContent: formatMoney(cat.totalMinor, currency) }), el('td', { textContent: `${cat.percent}%` }))
+    ))
+  );
+
   return el('div', { className: 'card-inset' },
     el('h3', { textContent: 'Category Breakdown' }),
-    el('div', { style: 'display:flex;align-items:center;gap:1rem;flex-wrap:wrap;margin-top:0.5rem;' }, svg, legend)
+    el('div', { style: 'display:flex;align-items:center;gap:1rem;flex-wrap:wrap;margin-top:0.5rem;' }, svg, legend),
+    srCatTable
   );
 }
 
@@ -193,6 +202,14 @@ export function renderStopSpendChart(stopBreakdown, totalMinor, currency) {
   }
 
   const maxMinor = Math.max(...nonZero.map((s) => s.totalMinor), 1);
+  const srStopTable = el('table', { className: 'sr-only' },
+    el('caption', { textContent: 'Spending by route stop' }),
+    el('thead', {}, el('tr', {}, el('th', { scope: 'col', textContent: 'Stop' }), el('th', { scope: 'col', textContent: 'Amount' }), el('th', { scope: 'col', textContent: 'Share' }))),
+    el('tbody', {}, nonZero.map((s) =>
+      el('tr', {}, el('td', { textContent: s.name }), el('td', { textContent: formatMoney(s.totalMinor, currency) }), el('td', { textContent: `${Math.round((s.totalMinor / totalMinor) * 100)}%` }))
+    ))
+  );
+
   return el('div', { className: 'card-inset' },
     el('h3', { textContent: 'Spend by Route Stop' }),
     el('div', { className: 'mt-sm' },
@@ -216,6 +233,7 @@ export function renderStopSpendChart(stopBreakdown, totalMinor, currency) {
           )
         );
       })
-    )
+    ),
+    srStopTable
   );
 }

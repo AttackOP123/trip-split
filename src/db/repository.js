@@ -29,6 +29,12 @@ import {
 } from './user-queries.js';
 import { addSettlementPaymentRecord, deleteSettlementPaymentRecord } from './settlement-queries.js';
 import { addPlannerItemRecord, deletePlannerItemRecord, updatePlannerItemRecord } from './planner-queries.js';
+import {
+  addExpensesBatchRecord,
+  deleteExpenseRecord,
+  insertSplitsBatch,
+  updateExpenseRecord
+} from './expense-queries.js';
 import { ensureUpgradeColumns } from './schema-upgrade.js';
 
 export { ConflictError, createDatabaseAdapter };
@@ -102,12 +108,15 @@ export class TripRepository {
     if (!userId) return [];
     const { rows } = await this.db.query(
       `SELECT t.*,
-              (SELECT COUNT(*) FROM members m WHERE m.trip_id = t.id) AS member_count,
-              (SELECT COUNT(*) FROM stops s WHERE s.trip_id = t.id) AS stop_count,
-              (SELECT COUNT(*) FROM expenses e WHERE e.trip_id = t.id) AS expense_count,
-              (SELECT COALESCE(SUM(e.amount_minor), 0) FROM expenses e WHERE e.trip_id = t.id) AS total_minor
+              COALESCE(mc.cnt, 0) AS member_count,
+              COALESCE(sc.cnt, 0) AS stop_count,
+              COALESCE(ec.cnt, 0) AS expense_count,
+              COALESCE(ec.total_minor, 0) AS total_minor
        FROM trips t
        INNER JOIN members me ON me.trip_id = t.id AND me.user_id = $1
+       LEFT JOIN (SELECT trip_id, COUNT(*) AS cnt FROM members GROUP BY trip_id) mc ON mc.trip_id = t.id
+       LEFT JOIN (SELECT trip_id, COUNT(*) AS cnt FROM stops GROUP BY trip_id) sc ON sc.trip_id = t.id
+       LEFT JOIN (SELECT trip_id, COUNT(*) AS cnt, COALESCE(SUM(amount_minor), 0) AS total_minor FROM expenses GROUP BY trip_id) ec ON ec.trip_id = t.id
        ORDER BY CASE WHEN t.status = 'active' THEN 0 ELSE 1 END, t.updated_at DESC
        LIMIT 50`,
       [userId]
@@ -242,19 +251,8 @@ export class TripRepository {
     return currentVersion + 1;
   }
 
-  async _insertSplitsBatch(tx, expenseId, splits) {
-    if (!splits || splits.length === 0) return;
-    const placeholders = [];
-    const params = [];
-    let idx = 1;
-    for (const sp of splits) {
-      placeholders.push(`($${idx++}, $${idx++}, $${idx++}, $${idx++})`);
-      params.push(expenseId, sp.memberId, sp.shareMinor, sp.isOverride ? 1 : 0);
-    }
-    await tx.query(
-      `INSERT INTO expense_splits (expense_id, member_id, share_minor, is_override) VALUES ${placeholders.join(', ')}`,
-      params
-    );
+  _insertSplitsBatch(tx, expenseId, splits) {
+    return insertSplitsBatch(tx, expenseId, splits);
   }
 
   async _syncTripEndpoints(tx, tripId) {
@@ -517,11 +515,24 @@ export class TripRepository {
       await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
       await tx.query('DELETE FROM stops WHERE id = $1 AND trip_id = $2', [stopId, tripId]);
       const { rows } = await tx.query('SELECT id FROM stops WHERE trip_id = $1 ORDER BY position ASC', [tripId]);
-      for (let i = 0; i < rows.length; i++) {
-        const isLast = i === rows.length - 1;
+      if (rows.length > 0) {
+        const posCases = [];
+        const params = [now, tripId];
+        let idx = 3;
+        const lastId = rows[rows.length - 1].id;
+        for (let i = 0; i < rows.length; i++) {
+          posCases.push(`WHEN $${idx++} THEN ${i}`);
+          params.push(rows[i].id);
+        }
+        const lastParamIdx = idx++;
+        params.push(lastId);
         await tx.query(
-          `UPDATE stops SET position = $1, travel_mode_to_next = CASE WHEN $2 = 1 THEN '' ELSE travel_mode_to_next END, updated_at = $3 WHERE id = $4 AND trip_id = $5`,
-          [i, isLast ? 1 : 0, now, rows[i].id, tripId]
+          `UPDATE stops
+           SET position = CASE id ${posCases.join(' ')} ELSE position END,
+               travel_mode_to_next = CASE WHEN id = $${lastParamIdx} THEN '' ELSE travel_mode_to_next END,
+               updated_at = $1
+           WHERE trip_id = $2`,
+          params
         );
       }
       await this._syncTripEndpoints(tx, tripId);
@@ -536,83 +547,19 @@ export class TripRepository {
   }
 
   async addExpense({ tripId, expenseInput, splits, createdBy, actorName, expectedVersion }) {
-    const now = new Date().toISOString();
-    const expenseId = `exp_${randomUUID().slice(0, 12)}`;
-
-    await this.db.withTransaction(async (tx) => {
-      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
-      await tx.query(
-        `INSERT INTO expenses (id, trip_id, title, amount_minor, original_amount_minor, original_currency, exchange_rate, category, expense_date, paid_by, split_type, is_fixed_cost, admin_override, stop_id, venue_name, sections_json, notes, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)`,
-        [
-          expenseId, tripId, expenseInput.title, expenseInput.amountMinor,
-          expenseInput.originalAmountMinor, expenseInput.originalCurrency, expenseInput.exchangeRate,
-          expenseInput.category, expenseInput.expenseDate, expenseInput.paidBy, expenseInput.splitType,
-          expenseInput.isFixedCost ? 1 : 0, expenseInput.adminOverride ? 1 : 0,
-          expenseInput.stopId, expenseInput.venueName || '', JSON.stringify(expenseInput.sections || []),
-          expenseInput.notes, createdBy, now
-        ]
-      );
-
-      await this._insertSplitsBatch(tx, expenseId, splits);
-
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        alreadyChecked: true,
-        actorName,
-        action: 'expense.added',
-        detail: `Logged "${expenseInput.title}"`
-      });
+    const [id] = await addExpensesBatchRecord(this, {
+      tripId,
+      entries: [{ expenseInput, splits }],
+      createdBy,
+      actorName,
+      expectedVersion
     });
-
-    return expenseId;
+    return id;
   }
 
-  async updateExpense({ tripId, expenseId, expenseInput, splits, actorName, expectedVersion }) {
-    const now = new Date().toISOString();
-    await this.db.withTransaction(async (tx) => {
-      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
-      await tx.query(
-        `UPDATE expenses
-         SET title = $1, amount_minor = $2, original_amount_minor = $3, original_currency = $4,
-             exchange_rate = $5, category = $6, expense_date = $7, paid_by = $8, split_type = $9,
-             is_fixed_cost = $10, admin_override = $11, stop_id = $12, venue_name = $13,
-             sections_json = $14, notes = $15, updated_at = $16
-         WHERE id = $17 AND trip_id = $18`,
-        [
-          expenseInput.title, expenseInput.amountMinor, expenseInput.originalAmountMinor,
-          expenseInput.originalCurrency, expenseInput.exchangeRate, expenseInput.category,
-          expenseInput.expenseDate, expenseInput.paidBy, expenseInput.splitType,
-          expenseInput.isFixedCost ? 1 : 0, expenseInput.adminOverride ? 1 : 0,
-          expenseInput.stopId, expenseInput.venueName || '', JSON.stringify(expenseInput.sections || []),
-          expenseInput.notes, now, expenseId, tripId
-        ]
-      );
-      await tx.query('DELETE FROM expense_splits WHERE expense_id = $1', [expenseId]);
-      await this._insertSplitsBatch(tx, expenseId, splits);
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        alreadyChecked: true,
-        actorName,
-        action: 'expense.updated',
-        detail: `Updated "${expenseInput.title}"`
-      });
-    });
-  }
-
-  async deleteExpense({ tripId, expenseId, expectedVersion, actorName }) {
-    await this.db.withTransaction(async (tx) => {
-      await this._lockTripAndCheckVersion(tx, tripId, expectedVersion);
-      await tx.query('DELETE FROM expenses WHERE id = $1 AND trip_id = $2', [expenseId, tripId]);
-      await this._bumpVersionAndLog(tx, {
-        tripId,
-        alreadyChecked: true,
-        actorName,
-        action: 'expense.deleted',
-        detail: 'Removed an expense entry'
-      });
-    });
-  }
+  addExpensesBatch(input) { return addExpensesBatchRecord(this, input); }
+  updateExpense(input) { return updateExpenseRecord(this, input); }
+  deleteExpense(input) { return deleteExpenseRecord(this, input); }
 
   addPlannerItem(input) { return addPlannerItemRecord(this, input); }
   updatePlannerItem(input) { return updatePlannerItemRecord(this, input); }

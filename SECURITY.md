@@ -14,7 +14,7 @@
    - Every `/api/trips*` endpoint requires an authenticated `auth_sessions` bearer token (`401` when logged out) and verifies trip membership (`403` when signed in as a non-member) before returning snapshots, activity logs, expenses, or CSV/JSON exports.
    - Signing out deletes the session token server-side (`POST /api/auth/logout`) and clears client storage.
    - Cross-trip references (`stopId`, `paidBy`, `memberId`, settlement participants) are validated strictly against the target trip's entities.
-   - Sliding-window rate limiting (`src/api/rate-limit.js`) protects authentication, demo, and join-code endpoints (keyed by both IP and user ID). *Note:* In-memory rate-limit buckets are per-process/per-serverless-instance; for multi-instance brute-force enforcement in production, pair with Netlify Edge / Upstash Redis or a Postgres rate-limit table.
+   - Atomic database-backed sliding/fixed-window rate limiting (`checkPersistentRateLimit` in `src/api/rate-limit.js`, backed by `rate_limits` in `migrations/003_rate_limits.sql`) protects authentication, demo, and join-code endpoints across serverless instances (keyed by both IP and user ID).
    - Server enforces **active** `Trip Admin` privileges (`role === 'admin' && status === 'active'`) on closing/reopening trips, toggling/rotating invite codes, changing roles, reactivating members, editing join dates, and applying late-joiner overrides.
    - Bounded request bodies (`128 KB`, returning HTTP `413`) and sanitized `500`/`503` responses prevent payload exhaustion and stack/SQL error leakage.
 5. **Optimistic Concurrency & Row Locking**:

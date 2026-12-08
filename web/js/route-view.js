@@ -65,7 +65,9 @@ function renderRouteFlowchart(stops, insightsByStopId, spendByStop, baseCurrency
       stopSpend > 0 ? formatMoney(stopSpend, baseCurrency) : null
     ].filter(Boolean).join(' · ') || 'Click for guide';
 
-    const g = svgEl('g', { style: 'cursor:pointer;', tabindex: '0', role: 'button', 'aria-label': `Stop ${idx + 1}: ${stop.name}` });
+    const g = svgEl('g', { style: 'cursor:pointer;', tabindex: '0', role: 'button', 'aria-label': `Stop ${idx + 1}: ${stop.name}` },
+      svgEl('title', {}, `${idx + 1}. ${stop.name}${stop.durationHours > 0 ? ` (${stop.durationHours}h)` : ''}${stopSpend > 0 ? ` · ${formatMoney(stopSpend, baseCurrency)}` : ''}`)
+    );
     g.addEventListener('click', () => onSelectStop(stop.id));
     g.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {

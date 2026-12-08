@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+/** Records a settled transfer payment between two trip members atomically. */
 export async function addSettlementPaymentRecord(repo, { tripId, paymentInput, createdBy, actorName, expectedVersion }) {
   const now = new Date().toISOString();
   const paymentId = `pay_${randomUUID().slice(0, 12)}`;
@@ -29,6 +30,7 @@ export async function addSettlementPaymentRecord(repo, { tripId, paymentInput, c
   return paymentId;
 }
 
+/** Reverts a recorded settlement payment atomically. */
 export async function deleteSettlementPaymentRecord(repo, { tripId, paymentId, expectedVersion, actorName }) {
   await repo.db.withTransaction(async (tx) => {
     await repo._lockTripAndCheckVersion(tx, tripId, expectedVersion);

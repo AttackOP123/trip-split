@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+/** Inserts a new collaborative planner item atomically. */
 export async function addPlannerItemRecord(repo, { tripId, itemInput, createdBy, actorName, expectedVersion }) {
   const now = new Date().toISOString();
   const itemId = `item_${randomUUID().slice(0, 12)}`;
@@ -25,6 +26,7 @@ export async function addPlannerItemRecord(repo, { tripId, itemInput, createdBy,
   return itemId;
 }
 
+/** Updates a planner item atomically. */
 export async function updatePlannerItemRecord(repo, { tripId, itemId, patch, expectedVersion, actorName }) {
   const now = new Date().toISOString();
   await repo.db.withTransaction(async (tx) => {
@@ -59,6 +61,7 @@ export async function updatePlannerItemRecord(repo, { tripId, itemId, patch, exp
   });
 }
 
+/** Deletes a planner item atomically. */
 export async function deletePlannerItemRecord(repo, { tripId, itemId, expectedVersion, actorName }) {
   await repo.db.withTransaction(async (tx) => {
     await repo._lockTripAndCheckVersion(tx, tripId, expectedVersion);

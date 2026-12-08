@@ -28,7 +28,7 @@ import {
   verifyPassword
 } from './auth.js';
 import { buildCsvExport } from './export.js';
-import { checkRateLimit, getClientKey } from './rate-limit.js';
+import { checkPersistentRateLimit, getClientKey } from './rate-limit.js';
 import { buildRouteInsights } from './suggestions.js';
 import {
   handleExpenseRoute,
@@ -192,7 +192,7 @@ export async function handleApiRequest(req, repo) {
   const clientKey = getClientKey(req);
 
   if (path === '/api/auth/register' && method === 'POST') {
-    const rl = checkRateLimit(`auth-reg:${clientKey}`, { max: 20 });
+    const rl = await checkPersistentRateLimit(repo.db, `auth-reg:${clientKey}`, { max: 20 });
     if (!rl.allowed) return json({ error: 'Too many attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
 
     const { data: body, errorResponse } = await readJsonBody(req);
@@ -215,7 +215,7 @@ export async function handleApiRequest(req, repo) {
   }
 
   if (path === '/api/auth/login' && method === 'POST') {
-    const rl = checkRateLimit(`auth-login:${clientKey}`, { max: 25 });
+    const rl = await checkPersistentRateLimit(repo.db, `auth-login:${clientKey}`, { max: 25 });
     if (!rl.allowed) return json({ error: 'Too many login attempts. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
 
     const { data: body, errorResponse } = await readJsonBody(req);
@@ -256,7 +256,7 @@ export async function handleApiRequest(req, repo) {
   }
 
   if (path === '/api/demo' && method === 'POST') {
-    const rl = checkRateLimit(`demo:${clientKey}`, { max: 15 });
+    const rl = await checkPersistentRateLimit(repo.db, `demo:${clientKey}`, { max: 15 });
     if (!rl.allowed) return json({ error: 'Too many demo requests. Please wait and try again.' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
     const seeded = await seedRajasthanDemoWorkspace(repo, authUser);
     const snapshot = await repo.getTripSnapshotByCode(seeded.joinCode);
@@ -319,8 +319,8 @@ export async function handleApiRequest(req, repo) {
   const subPath = tripMatch[2] || '';
 
   if (subPath === '/join' && method === 'POST') {
-    const rlIp = checkRateLimit(`join-ip:${clientKey}`, { max: 25 });
-    const rlUser = checkRateLimit(`join-user:${authUser.id}`, { max: 25 });
+    const rlIp = await checkPersistentRateLimit(repo.db, `join-ip:${clientKey}`, { max: 25 });
+    const rlUser = await checkPersistentRateLimit(repo.db, `join-user:${authUser.id}`, { max: 25 });
     if (!rlIp.allowed || !rlUser.allowed) {
       const retry = Math.max(rlIp.retryAfterSec || 0, rlUser.retryAfterSec || 0, 1);
       return json({ error: 'Too many join attempts. Please wait and try again.' }, 429, { 'Retry-After': String(retry) });

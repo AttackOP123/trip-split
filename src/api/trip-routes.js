@@ -13,7 +13,7 @@ import {
   validateStopInput,
   validateUpiId
 } from '../shared/validation.js';
-import { resolveExpenseSplits } from '../shared/settlement.js';
+import { allocateMultiPayerSplits, resolveExpenseSplits } from '../shared/settlement.js';
 import { isTripAdmin } from './auth.js';
 
 function validateAndResolveExpense(body, snapshot, caller) {
@@ -21,6 +21,11 @@ function validateAndResolveExpense(body, snapshot, caller) {
   if (error) return { error };
   if (!snapshot.members.some((m) => m.id === value.paidBy)) {
     return { error: 'Selected payer is not a member of this trip.' };
+  }
+  for (const p of value.payers || []) {
+    if (!snapshot.members.some((m) => m.id === p.memberId)) {
+      return { error: 'One or more selected payers are not members of this trip.' };
+    }
   }
   if (value.stopId && !snapshot.stops.some((s) => s.id === value.stopId)) {
     return { error: 'Selected stop does not belong to this trip.' };
@@ -198,19 +203,43 @@ export async function handleExpenseRoute({ repo, snapshot, subPath, method, body
     return { response: json({ error: 'Members who left the trip have read-only access.' }, 403) };
   }
   if (subPath === '/expenses' && method === 'POST') {
-    if (snapshot.expenses.length >= LIMITS.MAX_EXPENSES) {
-      return { response: json({ error: `Expense limit (${LIMITS.MAX_EXPENSES}) reached.` }, 400) };
-    }
     const resolved = validateAndResolveExpense(body, snapshot, caller);
     if (resolved.error) return { response: json({ error: resolved.error }, 400) };
-    await repo.addExpense({
-      tripId: snapshot.trip.id,
-      expenseInput: resolved.value,
-      splits: resolved.splits,
-      createdBy: caller.id,
-      actorName: caller.name,
-      expectedVersion
-    });
+    const payerCount = resolved.value.payers?.length || 1;
+    if (snapshot.expenses.length + payerCount > LIMITS.MAX_EXPENSES) {
+      return { response: json({ error: `Expense limit (${LIMITS.MAX_EXPENSES}) reached.` }, 400) };
+    }
+    if (payerCount > 1) {
+      const memberById = new Map(snapshot.members.map((m) => [m.id, m]));
+      const batches = allocateMultiPayerSplits(resolved.value.payers, resolved.splits);
+      const entries = batches.map((b) => ({
+        baseTitle: resolved.value.title,
+        expenseInput: {
+          ...resolved.value,
+          title: `${resolved.value.title} (Paid by ${memberById.get(b.paidBy)?.name || 'Member'})`.slice(0, 100),
+          paidBy: b.paidBy,
+          amountMinor: b.amountMinor,
+          originalAmountMinor: b.originalAmountMinor
+        },
+        splits: b.splits
+      }));
+      await repo.addExpensesBatch({
+        tripId: snapshot.trip.id,
+        entries,
+        createdBy: caller.id,
+        actorName: caller.name,
+        expectedVersion
+      });
+    } else {
+      await repo.addExpense({
+        tripId: snapshot.trip.id,
+        expenseInput: resolved.value,
+        splits: resolved.splits,
+        createdBy: caller.id,
+        actorName: caller.name,
+        expectedVersion
+      });
+    }
     return { status: 201 };
   }
 

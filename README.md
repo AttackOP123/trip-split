@@ -10,7 +10,7 @@ TripSplit is a production-ready collaborative travel workspace where groups regi
 1. **Try Live Demo or Register:** Click **Try Pre-filled Demo Trip (Rajasthan)** on the home page for a 1-click interactive workspace (`Rajasthan Roadtrip (Demo)`), or create an account (`scrypt` salted password hashing + bearer session persistence) and open any trip via shareable link or join code.
 2. **Plan:** Build a shared multi-stop route (`Origin → Stops → Destination`) with per-leg travel modes (`car`, `bus`, `train`, `flight`, `bike`, `walk`), arrival/departure timings, stay duration, and notes. Insert, edit, or reorder stops anytime.
 3. **Collaborate:** Invite friends via a shareable link or 8-character CSPRNG join code (`XXXX-XXXX`). Trip Admins can pause/resume invites or rotate join codes anytime to revoke old links. Live `ETag`-cached polling (with exponential backoff) + PostgreSQL `FOR UPDATE` row locking + optimistic concurrency (`version` + `409 Conflict`) protect simultaneous edits.
-4. **Track:** Log fixed upfront costs and daily expenses with **Hotel / Restaurant / Cab / Place Name** tracking, `Equal`, `Weighted Shares`, `Exact`, or **By Sections** (mixing Automatic + Manual splits within one bill), automatic late-joiner/early-leaver filtering, Admin overrides, personal lent/owes impact badges, and exact integer minor-unit rounding.
+4. **Track:** Log fixed upfront costs (single or **multiple payers**) and daily expenses with **Hotel / Restaurant / Cab / Place Name** tracking, `Equal`, `Weighted Shares`, `Exact`, or **By Sections** (mixing Automatic + Manual splits within one bill), automatic late-joiner/early-leaver filtering, Admin overrides, personal lent/owes impact badges, and exact integer minor-unit rounding.
 5. **Settle:** View live net balances, close the trip for end-of-trip analytics charts (category donut, day-wise spend trend, paid vs. consumed comparison, spend by route stop), get a minimized settlement plan eliminating circular debts, and record actual repayments with 1-click **Mark Paid**.
 
 ---
@@ -82,7 +82,7 @@ npm run db:migrate  # Runs SQL migrations
    - `DATABASE_URL` = your Supabase Session Pooler URI
    - `SESSION_SECRET` = random 64-char hex secret (`openssl rand -hex 32`)
    - `GEMINI_API_KEY` *(optional)* = Google AI Studio key for stop travel/food tips
-4. **Deploy:** Run `migrations/001_initial_schema.sql` and `migrations/002_indexes.sql` in Supabase (also auto-applied safely on startup) and verify `/api/health` returns `{"ok":true,"db":"postgres"}`.
+4. **Deploy:** Run `migrations/001_initial_schema.sql`, `migrations/002_indexes.sql`, and `migrations/003_rate_limits.sql` in Supabase (also auto-applied safely on startup) and verify `/api/health` returns `{"ok":true,"db":"postgres"}`.
 
 ---
 

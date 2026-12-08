@@ -431,7 +431,53 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
     }
   }
 
-  const paidBy = cleanText(input?.paidBy, 64);
+  const rawPayers = Array.isArray(input?.payers) ? input.payers : [];
+  let payers = [];
+  if (rawPayers.length > 0) {
+    const seenPayers = new Set();
+    const payerWeights = [];
+    let payerSubtotalSum = 0;
+    for (const p of rawPayers) {
+      const memberId = cleanText(p?.memberId, 64);
+      if (!memberId) return { error: 'Each payer entry requires a valid member.' };
+      if (seenPayers.has(memberId)) return { error: 'Duplicate member in payers list.' };
+      seenPayers.add(memberId);
+      const pMinor = Number.isInteger(p?.amountMinor)
+        ? p.amountMinor
+        : toMinorUnits(p?.amount, originalCurrency);
+      if (pMinor === null || pMinor <= 0) {
+        return { error: 'Each payer contribution must be greater than zero.' };
+      }
+      payerSubtotalSum += pMinor;
+      payerWeights.push({ memberId, pMinor });
+    }
+    if (payerSubtotalSum !== baseSubtotalMinor) {
+      return { error: 'Sum of payer amounts must equal the expense subtotal.' };
+    }
+    if (payerWeights.length === 1) {
+      payers = [];
+    } else {
+      const alloc = (total) => {
+        const totalSub = payerWeights.reduce((s, x) => s + x.pMinor, 0);
+        let rem = total;
+        const rows = payerWeights.map((x, idx) => {
+          const val = idx === payerWeights.length - 1 ? rem : Math.floor((total * x.pMinor) / totalSub);
+          rem -= val;
+          return val;
+        });
+        return rows;
+      };
+      const baseShares = alloc(amountMinor);
+      const origShares = alloc(originalAmountMinor);
+      payers = payerWeights.map((x, idx) => ({
+        memberId: x.memberId,
+        amountMinor: baseShares[idx],
+        originalAmountMinor: origShares[idx]
+      }));
+    }
+  }
+
+  const paidBy = payers.length > 0 ? payers[0].memberId : cleanText(input?.paidBy, 64);
   if (!paidBy) return { error: 'Payer is required.' };
 
   let splitType = SPLIT_TYPES.EQUAL;
@@ -491,6 +537,7 @@ export function validateExpenseInput(input, baseCurrency = 'INR') {
       exchangeRate,
       amountMinor,
       paidBy,
+      payers,
       splitType,
       isFixedCost,
       adminOverride,

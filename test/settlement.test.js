@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  allocateMultiPayerSplits,
   computeEqualSplits,
   computeTripAnalytics,
   computeWeightedSplits,
@@ -412,4 +413,41 @@ test('PS Sample Scenario (Rajasthan Trip): Aman, Riya, Karan, Neha late-joiner D
     { fromMemberId: 'riya', toMemberId: 'aman', amountMinor: 170000 },
     { fromMemberId: 'neha', toMemberId: 'aman', amountMinor: 30000 }
   ]);
+});
+
+test('Multi-payer fixed upfront cost allocates exact shares per payer and per participant without drift', () => {
+  const exp = validateExpenseInput({
+    title: 'Jaipur Heritage Hotel',
+    category: 'stay',
+    expenseDate: '2026-12-01',
+    amount: '100.01', // 10001 paise (uneven!)
+    isFixedCost: true,
+    payers: [
+      { memberId: 'aman', amount: '60.01' },
+      { memberId: 'riya', amount: '40.00' }
+    ],
+    participantIds: ['aman', 'riya', 'karan']
+  }, 'INR');
+  assert.equal(exp.error, undefined);
+  assert.equal(exp.value.payers.length, 2);
+
+  const targetSplits = computeEqualSplits(exp.value.amountMinor, ['aman', 'riya', 'karan'])
+    .map((s) => ({ ...s, isOverride: 0 }));
+  const batches = allocateMultiPayerSplits(exp.value.payers, targetSplits);
+  assert.equal(batches.length, 2);
+
+  // Each payer row's splits must sum exactly to that payer's paid amount
+  assert.equal(batches[0].splits.reduce((s, x) => s + x.shareMinor, 0), 6001);
+  assert.equal(batches[1].splits.reduce((s, x) => s + x.shareMinor, 0), 4000);
+
+  // Each participant's combined share across both rows must equal their exact target share
+  const combined = new Map();
+  for (const b of batches) {
+    for (const sp of b.splits) {
+      combined.set(sp.memberId, (combined.get(sp.memberId) || 0) + sp.shareMinor);
+    }
+  }
+  for (const t of targetSplits) {
+    assert.equal(combined.get(t.memberId), t.shareMinor);
+  }
 });

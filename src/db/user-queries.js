@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { mapUserRow } from './adapter.js';
 
+/** Creates a new user account row. */
 export async function createUserRecord(db, { name, email, passwordHash, upiId = '' }) {
   const now = new Date().toISOString();
   const userId = `usr_${randomUUID().slice(0, 12)}`;
@@ -28,6 +29,7 @@ export async function findUserRecordById(db, userId) {
   return rows[0] ? mapUserRow(rows[0]) : null;
 }
 
+/** Updates a user's display name and UPI ID across user and member rows atomically. */
 export async function updateUserProfileRecord(db, userId, { name, upiId }) {
   const now = new Date().toISOString();
   await db.withTransaction(async (tx) => {
@@ -41,6 +43,7 @@ export async function updateUserProfileRecord(db, userId, { name, upiId }) {
   return findUserRecordById(db, userId);
 }
 
+/** Persists a new hashed auth session and prunes expired sessions. */
 export async function createAuthSessionRecord(db, { tokenHash, userId, ttlDays = 30 }) {
   const now = new Date();
   const nowIso = now.toISOString();
