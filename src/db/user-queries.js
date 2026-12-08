@@ -1,14 +1,22 @@
 /**
- * User account and session persistence helpers shared by TripRepository.
+ * User account and session persistence helpers.
  */
 
-import { randomUUID } from 'node:crypto';
-import { mapUserRow } from './adapter.js';
+import { API_LIMITS } from '../shared/constants.js';
+import { newId, nowIso } from './helpers.js';
+import { mapUserRow } from './row-mappers.js';
 
-/** Creates a new user account row. */
+const MS_PER_DAY = 86_400_000;
+
+/**
+ * Creates a new user account row.
+ * @param {object} db
+ * @param {{ name: string, email: string, passwordHash: string, upiId?: string }} input
+ * @returns {Promise<object>}
+ */
 export async function createUserRecord(db, { name, email, passwordHash, upiId = '' }) {
-  const now = new Date().toISOString();
-  const userId = `usr_${randomUUID().slice(0, 12)}`;
+  const now = nowIso();
+  const userId = newId('usr');
   const normalizedEmail = email.toLowerCase();
   await db.query(
     `INSERT INTO users (id, name, email, password_hash, upi_id, created_at)
@@ -18,20 +26,38 @@ export async function createUserRecord(db, { name, email, passwordHash, upiId = 
   return { id: userId, name, email: normalizedEmail, upiId, createdAt: now };
 }
 
+/**
+ * Finds a user record by email, including `passwordHash` for login verification.
+ * @param {object} db
+ * @param {string} email
+ * @returns {Promise<object|null>}
+ */
 export async function findUserRecordByEmail(db, email) {
   const { rows } = await db.query('SELECT * FROM users WHERE email = $1', [String(email || '').toLowerCase().trim()]);
   if (rows.length === 0) return null;
   return { ...mapUserRow(rows[0]), passwordHash: rows[0].password_hash };
 }
 
+/**
+ * Finds a public user profile by user ID.
+ * @param {object} db
+ * @param {string} userId
+ * @returns {Promise<object|null>}
+ */
 export async function findUserRecordById(db, userId) {
   const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [userId]);
   return rows[0] ? mapUserRow(rows[0]) : null;
 }
 
-/** Updates a user's display name and UPI ID across user and member rows atomically. */
+/**
+ * Updates a user's display name and UPI ID across user and member rows atomically.
+ * @param {object} db
+ * @param {string} userId
+ * @param {{ name: string, upiId: string }} patch
+ * @returns {Promise<object|null>}
+ */
 export async function updateUserProfileRecord(db, userId, { name, upiId }) {
-  const now = new Date().toISOString();
+  const now = nowIso();
   await db.withTransaction(async (tx) => {
     await tx.query('UPDATE users SET name = $1, upi_id = $2 WHERE id = $3', [name, upiId, userId]);
     await tx.query('UPDATE members SET name = $1, upi_id = $2 WHERE user_id = $3', [name, upiId, userId]);
@@ -43,28 +69,48 @@ export async function updateUserProfileRecord(db, userId, { name, upiId }) {
   return findUserRecordById(db, userId);
 }
 
-/** Persists a new hashed auth session and prunes expired sessions. */
-export async function createAuthSessionRecord(db, { tokenHash, userId, ttlDays = 30 }) {
+/**
+ * Persists a new hashed auth session and prunes expired sessions.
+ * @param {object} db
+ * @param {{ tokenHash: string, userId: string, ttlDays?: number }} input
+ * @returns {Promise<void>}
+ */
+export async function createAuthSessionRecord(db, { tokenHash, userId, ttlDays = API_LIMITS.SESSION_TTL_DAYS }) {
   const now = new Date();
-  const nowIso = now.toISOString();
-  const expires = new Date(now.getTime() + ttlDays * 86400000).toISOString();
+  const nowStr = now.toISOString();
+  const expires = new Date(now.getTime() + ttlDays * MS_PER_DAY).toISOString();
   await db.withTransaction(async (tx) => {
-    await tx.query('DELETE FROM auth_sessions WHERE expires_at <= $1', [nowIso]);
+    await tx.query('DELETE FROM auth_sessions WHERE expires_at <= $1', [nowStr]);
     await tx.query(
       `INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at)
        VALUES ($1, $2, $3, $4)`,
-      [tokenHash, userId, nowIso, expires]
+      [tokenHash, userId, nowStr, expires]
     );
   });
 }
 
+/**
+ * Resolves a valid unexpired user session from a token digest.
+ * @param {object} db
+ * @param {string} tokenHash
+ * @returns {Promise<object|null>}
+ */
 export async function findUserBySessionHash(db, tokenHash) {
-  const now = new Date().toISOString();
   const { rows } = await db.query(
     `SELECT u.* FROM auth_sessions s
      INNER JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = $1 AND s.expires_at > $2`,
-    [tokenHash, now]
+    [tokenHash, nowIso()]
   );
   return rows[0] ? mapUserRow(rows[0]) : null;
+}
+
+/**
+ * Deletes an auth session record by token digest.
+ * @param {object} db
+ * @param {string} tokenHash
+ * @returns {Promise<void>}
+ */
+export async function deleteAuthSessionRecord(db, tokenHash) {
+  await db.query('DELETE FROM auth_sessions WHERE token_hash = $1', [tokenHash]);
 }
