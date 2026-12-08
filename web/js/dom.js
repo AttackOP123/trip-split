@@ -6,6 +6,7 @@ import { formatCurrency as sharedFormatCurrency, getCurrencyInfo } from '/shared
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const AVATAR_PALETTE = ['#0f766e', '#2563eb', '#b45309', '#7c3aed', '#db2777', '#059669', '#dc2626', '#4338ca'];
+const TOAST_DURATION_MS = 4200;
 
 export function avatarBadge(name, index = 0) {
   const parts = String(name || '?').trim().split(/\s+/).map((p) => p.replace(/^[^A-Za-z0-9]+/, '')).filter(Boolean);
@@ -116,7 +117,51 @@ export function showToast(message, type = 'success') {
     textContent: message
   });
   region.appendChild(toast);
-  setTimeout(() => toast.remove(), 4200);
+  setTimeout(() => toast.remove(), TOAST_DURATION_MS);
+}
+
+/**
+ * Opens a modal containing a validated form with consistent error display and submit-locking.
+ */
+export function openFormModal({
+  title,
+  introNode = null,
+  fields = [],
+  submitLabel = 'Save',
+  submitClass = 'btn btn-primary',
+  onSubmit
+}) {
+  const errorBox = el('div', { className: 'field-error field-full', role: 'alert', hidden: true });
+  const submitBtn = el('button', { type: 'submit', className: submitClass, textContent: submitLabel });
+
+  const form = el('form', {
+    className: 'grid-form',
+    novalidate: true,
+    onSubmit: async (e) => {
+      e.preventDefault();
+      errorBox.hidden = true;
+      submitBtn.disabled = true;
+      try {
+        const result = await onSubmit(errorBox);
+        if (result !== false) closeModal();
+      } catch (err) {
+        errorBox.textContent = err.message || 'Action failed.';
+        errorBox.hidden = false;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+  },
+    introNode,
+    ...fields,
+    errorBox,
+    el('div', { className: 'field field-full', style: 'display:flex;justify-content:flex-end;gap:0.5rem;' },
+      el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal, textContent: 'Cancel' }),
+      submitBtn
+    )
+  );
+
+  openModal(title, form);
 }
 
 export function openModal(title, contentNode) {
