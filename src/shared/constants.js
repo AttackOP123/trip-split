@@ -119,6 +119,13 @@ export const DB_LIMITS = Object.freeze({
   PG_CONNECT_TIMEOUT_MS: 8000
 });
 
+export const COMMON_SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+});
+
 export const AUDIT_ACTIONS = Object.freeze({
   TRIP_CREATED: 'trip.created',
   TRIP_UPDATED: 'trip.updated',

@@ -3,6 +3,7 @@
  */
 
 import { createDatabaseAdapter, TripRepository } from '../../src/db/repository.js';
+import { json } from '../../src/api/http.js';
 import { handleApiRequest } from '../../src/api/router.js';
 
 let cachedRepo = null;
@@ -18,15 +19,12 @@ function getRepo() {
 export default async (req) => {
   const dbUrl = process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || process.env.NETLIFY_DB_URL;
   if (!dbUrl && process.env.NETLIFY === 'true') {
-    return new Response(
-      JSON.stringify({
+    return json(
+      {
         error:
           'DATABASE_URL is not configured in Netlify Environment Variables. Add your Supabase Session/Transaction Pooler PostgreSQL URL and redeploy.'
-      }),
-      {
-        status: 503,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' }
-      }
+      },
+      503
     );
   }
   return handleApiRequest(req, getRepo());

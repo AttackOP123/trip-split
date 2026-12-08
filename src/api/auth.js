@@ -98,7 +98,8 @@ export function extractAuthBearerToken(req) {
  * Extracts caller member identity strictly from an authenticated user session.
  * @param {Request} _req
  * @param {Array<object>} members
- * @param {{ id: string }|null} authUser
+ * @param {{ id: string }|null} [authUser=null]
+ * @returns {object|null}
  */
 export function resolveCallerMember(_req, members, authUser = null) {
   if (!authUser?.id) return null;
@@ -108,6 +109,7 @@ export function resolveCallerMember(_req, members, authUser = null) {
 /**
  * Returns true if the caller is an active Trip Admin.
  * @param {object|null} caller
+ * @returns {boolean}
  */
 export function isTripAdmin(caller) {
   return Boolean(caller && caller.role === MEMBER_ROLES.ADMIN && caller.status === MEMBER_STATUS.ACTIVE);

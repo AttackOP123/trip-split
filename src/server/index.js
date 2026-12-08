@@ -7,7 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabaseAdapter, TripRepository } from '../db/repository.js';
 import { handleApiRequest } from '../api/router.js';
-import { LIMITS } from '../shared/constants.js';
+import { API_LIMITS } from '../shared/constants.js';
 import { loadLocalEnv } from './env.js';
 import { createStaticHandler } from './static.js';
 
@@ -15,7 +15,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(HERE, '../../web');
 const SHARED_DIR = resolve(HERE, '../shared');
 
-const MAX_BODY_BYTES = LIMITS.MAX_BODY_BYTES;
+const MAX_BODY_BYTES = API_LIMITS.MAX_JSON_BODY_BYTES;
 
 class PayloadTooLargeError extends Error {
   constructor() {

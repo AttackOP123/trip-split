@@ -2,27 +2,32 @@
  * Bounded in-memory sliding-window rate limiter for authentication and join-code endpoints.
  */
 
-const BUCKETS = new Map();
-const MAX_BUCKETS = 2000;
+import { API_LIMITS } from '../shared/constants.js';
 
+const BUCKETS = new Map();
+
+/**
+ * Derives a rate-limit client key from proxy/Netlify client IP headers.
+ * @param {Request} req
+ * @returns {string}
+ */
 export function getClientKey(req) {
   const fwd = req.headers.get('x-forwarded-for') || '';
-  const ip = fwd.split(',')[0].trim() || req.headers.get('x-nf-client-connection-ip') || 'local';
-  return ip;
+  return fwd.split(',')[0].trim() || req.headers.get('x-nf-client-connection-ip') || 'local';
 }
 
 /**
- * Checks whether a request key is within the allowed rate limit.
+ * Checks whether a request key is within the allowed in-memory sliding-window rate limit.
  * @param {string} key
- * @param {{ windowMs?: number, max?: number }} opts
+ * @param {{ windowMs?: number, max?: number }} [opts={}]
  * @returns {{ allowed: boolean, retryAfterSec: number }}
  */
-export function checkRateLimit(key, { windowMs = 60_000, max = 30 } = {}) {
+export function checkRateLimit(key, { windowMs = API_LIMITS.RATE_WINDOW_MS, max = API_LIMITS.RATE_DEFAULT_MAX } = {}) {
   const now = Date.now();
   const cutoff = now - windowMs;
   let timestamps = BUCKETS.get(key);
   if (!timestamps) {
-    if (BUCKETS.size >= MAX_BUCKETS) {
+    if (BUCKETS.size >= API_LIMITS.RATE_MAX_BUCKETS) {
       const oldestKey = BUCKETS.keys().next().value;
       BUCKETS.delete(oldestKey);
     }
@@ -43,6 +48,7 @@ export function checkRateLimit(key, { windowMs = 60_000, max = 30 } = {}) {
   return { allowed: true, retryAfterSec: 0 };
 }
 
+/** Clears all in-memory rate-limit buckets (used by tests). */
 export function resetRateLimits() {
   BUCKETS.clear();
 }
@@ -55,7 +61,7 @@ export function resetRateLimits() {
  * @param {{ windowMs?: number, max?: number }} [opts]
  * @returns {Promise<{ allowed: boolean, retryAfterSec: number }>}
  */
-export async function checkPersistentRateLimit(db, key, { windowMs = 60_000, max = 30 } = {}) {
+export async function checkPersistentRateLimit(db, key, { windowMs = API_LIMITS.RATE_WINDOW_MS, max = API_LIMITS.RATE_DEFAULT_MAX } = {}) {
   if (!db) return checkRateLimit(key, { windowMs, max });
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -72,7 +78,7 @@ export async function checkPersistentRateLimit(db, key, { windowMs = 60_000, max
   );
 
   if (Math.random() < 0.05) {
-    db.query('DELETE FROM rate_limits WHERE reset_at <= $1', [nowIso]).catch(() => {});
+    db.query('DELETE FROM rate_limits WHERE reset_at <= $1', [nowIso]).catch(() => { /* Best-effort expired-bucket cleanup */ });
   }
 
   const row = rows[0];

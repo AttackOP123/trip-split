@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { extname, normalize, resolve, sep } from 'node:path';
+import { COMMON_SECURITY_HEADERS } from '../shared/constants.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -21,11 +22,9 @@ const MIME_TYPES = {
 const STATIC_SECURITY_HEADERS = {
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Resource-Policy': 'same-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  ...COMMON_SECURITY_HEADERS
 };
 
 function computeWeakEtag(stat, buf) {
